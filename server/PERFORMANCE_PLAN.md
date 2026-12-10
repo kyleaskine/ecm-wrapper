@@ -683,7 +683,26 @@ uvicorn RSS every 5 minutes from 2026-11-24 02:38Z to 2026-12-10 14:36Z
   8 MB). A 35 MB residue upload, the largest in the copy, left 100 MB:
   `parse_residue_file` holds the bytes, the decoded string and two
   intermediate copies at once. Every other page stayed at or below 13 MB.
-  The nginx log and the residue upload times will show which it was.
+- Neither was the cause, and nothing else in the logs explains it either. The
+  nginx log is in UTC, and its upload counts match `ecm_residues` hour for hour.
+  Comparing the spike with the 24 hours before it:
+  - During the spike, residue files were at most 7.7 MB, and upload volume
+    matched quiet hours (Dec 8 00–09: ~100 MB an hour, median RSS 118 MB).
+  - Dashboard and P-1 traffic was light during the spike. The busiest
+    dashboard hours (Dec 8 10–14, ~300 requests an hour) had normal RSS.
+  - The `/api/v1` mix stayed the same: only `/ecm-work` rose (3,709 to
+    4,557), and everything else was flat or lower.
+  - Submissions whose `raw_output` hit the 1 MB cap didn't line up with it.
+    There were 0–1 an hour on Dec 9 18–21, when RSS was ~340 MB, and 22–25 an
+    hour on Dec 10 13–15, when it was ~120 MB.
+  - A t-level class computed for the first time costs at most 11 MB.
+- Since the cause is unknown, `app/services/memory_watch.py` (deployed after
+  2026-12-10) logs a warning for any request during which the process's
+  anonymous memory (RssAnon + VmSwap, so swap-ins don't count) grows by
+  50 MB or more. The line names the method, path, status, request body
+  size, duration and overlapping requests. If it recurs, run
+  `docker logs server-api-1 2>&1 | grep "Memory grew"` before the next
+  deploy replaces the container and its logs.
 - Decision: `--limit-max-requests 100000` in `docker/Dockerfile`, shipped
   with item 4. That is about one restart a week at current traffic. The
   limit stays as a weekly fresh start on a host that runs this close to

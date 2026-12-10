@@ -404,3 +404,20 @@ leftovers and lowered composites with a partial stage 2.
   least 20 requests (so one request hitting the 60 s timeout does not warn).
   The counts are per process and reset on restart. A warning is the cue to
   revisit 4b.
+
+### Memory Growth Log (2026-12)
+- `MemoryWatchMiddleware` (`app/services/memory_watch.py`) logs a warning,
+  "Memory grew N MB during METHOD 'path' (...)", whenever a request ends with
+  the process's anonymous memory 50 MB or more above where it started. Anonymous
+  memory is RssAnon + VmSwap, so pages swapped back in don't count. The
+  line gives the status, request body size, duration and how many other
+  requests overlapped (handlers share a thread pool, so the growth may belong
+  to one of those). Memory a request frees before it ends is not seen.
+- Why: from 2026-12-09 to 2026-12-10 the process held 250-400 MB for a day,
+  and no log explained it (PERFORMANCE_PLAN.md item 7). Find the lines with
+  `docker logs server-api-1 2>&1 | grep "Memory grew"`; a deploy replaces the
+  container and its logs.
+- It reads `/proc/self/status` twice per request (about 27 µs each) and passes
+  requests straight through where that file is missing.
+- The Dockerfile's `--limit-max-requests` is 100000 (about one restart a
+  week), not 5000: the memory log showed no leak.
