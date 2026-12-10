@@ -429,6 +429,69 @@ e. **Leaderboard** (`web.py:761`). Five queries over the same window. Three of
 uncached and under 5 ms cached, admin dashboard under 250 ms, P-1 status page
 under 200 ms with identical content. These are targets, not measurements. `tests/test_html_pages.py` passes.
 
+**Implemented 2026-11-24: 4a, 4c, 4d, 4e and both correctness fixes. 4b
+skipped for now.** Migration `9eff7cc1af07`.
+- **4b, skipped (decision 5).** The nginx logs for 2026-11-10 to 11-24 had
+  about 12,300 public dashboard requests, typically 300–1,200 a day (2,683 on
+  11-23). Declared crawlers (ElevenLabs, Amazonbot, Reflectionbot) made
+  5,300 of them, and outdated-Chrome strings, typical of scrapers, most of
+  the rest. After 4a–4e that is minutes of worker time a day, so Kyle chose
+  to watch rather than cache. The admin dashboard's Public Page Traffic
+  panel (`app/services/traffic_monitor.py`) warns when public pages take 10%
+  of an hour or 50% of a minute; revisit 4b then, starting from the panel's
+  top paths (a cache helps only if the same URLs repeat).
+- **4a.** Without a filter, the most recently worked composites come from
+  the newest 5,000 attempts, widened by doubling until they hold enough
+  composites (`_recent_composite_ids` in `query_helpers.py`). The index is
+  `(created_at, composite_id)`, ascending: PostgreSQL scans it backward, so
+  DESC buys nothing. It replaces `ix_ecm_attempts_created_at`. On the copy
+  the lookup is an index-only scan of 24 buffers and 1.5 ms. The total is
+  skipped with `with_total=False`; both dashboards pass it. `/curves` keeps
+  its total, now `count(DISTINCT composite_id)` over
+  `ix_ecm_attempts_composite_id` (13 ms instead of 138 ms). The detail rows
+  are skipped when `attempts_per_composite` is 0. Filtered calls keep the
+  full aggregation. Ties on the newest attempt break on composite id.
+- **Correctness.** The detail rows are the newest `attempts_per_composite`
+  attempts of each composite (`row_number()` per composite). A `client_id`
+  filter now applies to the stats and the detail rows too.
+- **4c.** One grouped pass over the pm1/pp1 attempts (index-only, 201
+  buffers), joined to the composites; the summary is one aggregate and the
+  page one query. Rows tied on target t-level are now ordered by id; before,
+  their order was arbitrary. The required-B1 expression moved to
+  `query_helpers.required_p1_b1_case()`. Both remaining queries read the
+  composites heap (12,250 buffers each); an index-only path would need a new
+  index on composites, which this page does not justify.
+- **4d.** The public dashboard counts its composites in one query, and
+  without a filter counts attempts as all minus superseded (two index-only
+  counts, 33 ms instead of a 76 ms table scan). The admin summary makes four
+  queries instead of seven.
+- **4e.** One grouped query gives the leaderboard's top contributors, total
+  curves and active clients. Tied clients now sort by client id.
+- **Equivalence on the copy.** Template contexts before and after: identical
+  for both dashboards (with and without filters), the admin summary, the
+  ungrouped `/curves` and the leaderboards. On grouped `/curves` the composites, order,
+  totals and stats are identical; only the detail rows changed, as intended.
+  The P-1 page matched the old Python logic (with an id tie-break) on all 168
+  parameter sets tried, types included.
+- **Timings on the copy** (best of 3, warm, against the baseline taken just
+  before): public dashboard 310 → 40 ms, admin dashboard 330 → 66 ms, P-1
+  page 1,110 → 90 ms (117 ms with `status_filter=none`), `/curves` 287 →
+  39 ms, leaderboard (365 days) 155 → 66 ms. With a project filter the public
+  dashboard is 425 → 220 ms; that path still aggregates.
+- **Tests:** `tests/test_dashboard_queries.py`.
+- **Review follow-ups (2026-11-24).** The recent-attempts window is ordered
+  `created_at DESC, composite_id DESC`, like the tie-break, so ties at its
+  edge resolve as the full aggregation would (still a 24-buffer backward
+  index-only scan). The unfiltered attempt total is one statement (two
+  index-only subqueries, one snapshot). `/curves` and the P-1 page cap
+  `offset` at 10,000,000, since 10^18 overflowed bigint and returned a 500.
+  `/p1-work` assigns `get_b1_above_tlevel(target)` without the `or 35.0`
+  fallback, matching its filter and the P-1 page. The traffic panel keys on
+  route templates (raw paths were unbounded), times until the response
+  starts, warns on a busy minute only within the last hour and with 20+
+  requests, stores the bot flag per user agent, labels the hour tables'
+  coverage, and is injected with `get_traffic_monitor()`.
+
 ### 5. Stop loading `raw_output`
 
 **Problem.** `raw_output` averages 442 KB where present and is capped at 1 MB.
@@ -602,6 +665,30 @@ returns "should exit"), so count the starts instead:
   resets it whenever the daemon or the container is started fresh (Postgres
   and `ratings` had both been up 3 days).
 
+**Memory log and decision, 2026-12-10.** `/root/api-mem.sh` sampled the
+uvicorn RSS every 5 minutes from 2026-11-24 02:38Z to 2026-12-10 14:36Z
+(4,748 samples, 35 container starts, no gaps).
+- No leak. Within a run, RSS swings between about 50 and 350 MB within
+  minutes and comes back down in the same process; it does not climb with
+  the run's age. Readings far below the ~80 MB baseline are pages swapped
+  out under host pressure, not freed memory.
+- Restarts came more often: the median gap was 14 hours over the first 12,
+  and 8 hours over the last 12. At 5,000 requests a run, that is about 8,500
+  and about 15,000 requests a day.
+- From 2026-12-09 12:30Z to 2026-12-10 13:00Z, RSS stayed at 250–400 MB
+  through two restarts, and the host's available memory fell to 78 MB. The
+  load came from requests, and it stopped without a restart. Measured on the
+  copy, two kinds of request could cause it. The pre-item-4 P-1 page took
+  1.9 s, and the process kept 92 MB after it (item 4's version: 0.3 s and
+  8 MB). A 35 MB residue upload, the largest in the copy, left 100 MB:
+  `parse_residue_file` holds the bytes, the decoded string and two
+  intermediate copies at once. Every other page stayed at or below 13 MB.
+  The nginx log and the residue upload times will show which it was.
+- Decision: `--limit-max-requests 100000` in `docker/Dockerfile`, shipped
+  with item 4. That is about one restart a week at current traffic. The
+  limit stays as a weekly fresh start on a host that runs this close to
+  its memory.
+
 ### 8. Duplicate indexes
 
 Every insert and every non-HOT update maintains all of a table's indexes;
@@ -760,9 +847,11 @@ The existing tests pass.
    (median 2.9 KB); only the few large ones would be truncated.
 3. **Removing `--limit-max-requests`** (item 7), since it was added on purpose.
    Recommendation: remove it once the log check confirms the restarts.
+   Decided 2026-12-10: raised to 100,000 instead of removed (see item 7).
 4. **Dropping the conditional indexes** in item 8, after the usage query.
 5. **Public page cache** (item 4b): in the app or in nginx, or skipped if the
-   access logs show little crawler traffic.
+   access logs show little crawler traffic. Decided 2026-11-24: skipped for
+   now, with a warning on the admin dashboard (see item 4).
 
 ## 5. Checks to run on production
 
@@ -788,9 +877,11 @@ After deploying index migrations, run `ANALYZE` once on `composites`,
    restarts happen about every 20 hours, so item 7 can follow on its own.
 3. Item 5, then item 6 (both implemented 2026-11-23).
 4. Item 10 (implemented 2026-11-23).
-5. Item 4.
+5. Item 4 (implemented 2026-11-24 as `9eff7cc1af07`; 4b skipped, with a
+   load warning on the admin dashboard instead).
 6. Items 7–9 as Kyle decides. Item 8's unconditional drops can go with step 1.
    Its conditional drops wait for usage numbers collected after step 5.
+   Item 7 (limit raised to 100,000) ships with item 4; item 9 needed no change.
 
 ## Appendix A: the production copy
 

@@ -120,7 +120,9 @@ class ECMAttempt(Base, TimestampMixin):
         Index('ix_ecm_attempts_composite_method', 'composite_id', 'method'),
         Index('ix_ecm_attempts_client_status', 'client_id', 'status'),
         Index('ix_ecm_attempts_factor_found', 'factor_found'),
-        Index('ix_ecm_attempts_created_at', 'created_at'),  # dashboard 24h counts / recent-first ordering
+        # Newest-first listings and 24h counts; composite_id makes the dashboards'
+        # recently-worked-composites lookup an index-only scan
+        Index('ix_ecm_attempts_created_composite', 'created_at', 'composite_id'),
         # P-1/P+1 coverage per composite (/p1-work, P-1 dashboard page)
         Index('ix_ecm_attempts_p1_coverage', 'composite_id', 'method', 'b1',
               postgresql_include=['curves_completed'],

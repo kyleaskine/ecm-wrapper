@@ -368,4 +368,39 @@ leftovers and lowered composites with a partial stage 2.
 - Deduplicated factors in work summary (sorted numerically)
 - Multi-factor indicators: `[+N more]` badge in attempts tables
 - Delete button with confirmation on admin composite details
-- Admin dashboard auto-refreshes every 30 seconds
+- No page refreshes itself (the timers were removed in 2025-11)
+
+### Dashboard Queries (2026-11)
+- `get_aggregated_attempts()` (`app/utils/query_helpers.py`) lists the most
+  recently worked composites. Without a filter it reads only the newest
+  attempts (`_recent_composite_ids`, an index-only scan of
+  `ix_ecm_attempts_created_composite`), doubling the window until it holds
+  enough composites. With a `client_id`, `method`, `priority` or `project_id`
+  filter it aggregates every matching attempt.
+- Its detail rows are the newest `attempts_per_composite` attempts of each
+  composite, and a `client_id` or `method` filter applies to the stats and
+  detail rows as well. `with_total=False` skips the pagination count; the
+  dashboards pass it, `/curves` does not.
+- `/dashboard/p1-testing-status` counts, filters and pages in SQL: one
+  grouped pass over the pm1/pp1 attempts (`ix_ecm_attempts_p1_coverage`)
+  joined to the composites. The required B1 is
+  `required_p1_b1_case()`, shared with `/p1-work`'s filter; it must stay in
+  step with `get_b1_above_tlevel()`, which `/p1-work` uses for the assigned
+  B1 (no `or 35.0` fallback, so a target of 0 means t20 everywhere).
+- `/curves` and the P-1 page cap `offset` at `MAX_OFFSET` (10,000,000): it
+  reaches SQL as a bigint, and larger values returned a 500.
+- `tests/test_dashboard_queries.py` covers these and the combined counters.
+- **Crawler load panel.** The public pages have no cache (PERFORMANCE_PLAN.md
+  item 4b was skipped: in 2026-11 crawlers made about three quarters of
+  ~800 requests a day, but the pages are cheap). `PublicTrafficMiddleware`
+  (`app/services/traffic_monitor.py`) times every `/api/v1/dashboard/...`
+  request, in memory, per minute for 24 hours, keyed by the matched route
+  template (never the raw path; 404s count as `(unmatched)`). Handler time
+  runs from arrival to the start of the response, summed over requests, so
+  overlapping requests add up and slow clients' downloads do not count. The
+  admin dashboard (via `get_traffic_monitor()`) shows the numbers, the top
+  user agents and routes, and a warning banner when handler time reaches
+  10% of the last hour, or 50% of a minute in the last hour that had at
+  least 20 requests (so one request hitting the 60 s timeout does not warn).
+  The counts are per process and reset on restart. A warning is the cue to
+  revisit 4b.

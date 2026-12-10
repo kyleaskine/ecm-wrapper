@@ -30,6 +30,9 @@ RUN chmod +x /app/bin/t-level
 # Memory-optimized settings for 1GB RAM droplet:
 # - Single worker (multiple workers caused OOM/swapping)
 # - limit-concurrency: Max simultaneous requests to prevent memory exhaustion
-# - limit-max-requests: Restart worker after N requests to prevent memory leaks
+# - limit-max-requests: Restart the process after N requests, as a backstop.
+#   It exits and Docker restarts the container (a few seconds of 502s, caches
+#   emptied). 2026-12 memory log: no leak, so this is about weekly at
+#   ~15k requests/day (5000 meant three restarts a day). PERFORMANCE_PLAN.md item 7.
 # - timeout-keep-alive: Shorter keepalive to free connections faster
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --limit-concurrency 20 --limit-max-requests 5000 --timeout-keep-alive 5"]
+CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --limit-concurrency 20 --limit-max-requests 100000 --timeout-keep-alive 5"]

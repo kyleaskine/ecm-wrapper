@@ -127,6 +127,21 @@
     </div>
 </div>
 
+{% if public_traffic.warnings %}
+<div class="section" style="border-left: 5px solid #fd7e14;">
+    <div class="section-header">⚠️ Public page load is high</div>
+    <div class="section-content">
+        {% for warning in public_traffic.warnings %}
+        <p style="margin: 0 0 6px 0;">{{ esc(warning) }}</p>
+        {% endfor %}
+        <p class="small-text" style="margin: 0; color: #666;">
+            Probably crawlers. See Public Page Traffic below, and item 4b
+            (a page cache) in server/PERFORMANCE_PLAN.md.
+        </p>
+    </div>
+</div>
+
+{% endif %}
 <div class="section">
     <div class="section-header">🔍 Quick Navigation</div>
     <div class="section-content">
@@ -323,6 +338,77 @@
                 </tbody>
             </table>
         </div>
+    </div>
+</div>
+
+{% set traffic = public_traffic %}
+<div class="section">
+    <div class="section-header">🕷️ Public Page Traffic</div>
+    <div class="section-content">
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 20px; margin-bottom: 15px;">
+            <div>
+                <strong>Last hour:</strong>
+                {{ traffic.last_hour.requests }} requests,
+                <span class="{{ 'health-warning' if traffic.last_hour.busy_pct >= traffic.hour_busy_warn_pct else 'health-good' }}">
+                    {{ '%.0f'|format(traffic.last_hour.seconds) }} s handler time
+                    ({{ '%.1f'|format(traffic.last_hour.busy_pct) }}% of the hour)</span>
+                <br/><span class="small-text">{{ '%.0f'|format(traffic.last_hour.bot_pct) }}% declared bots</span>
+            </div>
+            <div>
+                <strong>Last {{ '%.1f'|format(traffic.covered_hours) }} h:</strong>
+                {{ traffic.window.requests }} requests,
+                {{ '%.0f'|format(traffic.window.seconds) }} s total,
+                {{ '%.0f'|format(traffic.window.avg_ms) }} ms average
+                <br/><span class="small-text">{{ '%.0f'|format(traffic.window.bot_pct) }}% declared bots</span>
+            </div>
+            <div>
+                <strong>Busiest minute:</strong>
+                {% if traffic.peak_minute %}
+                <span class="{{ 'health-warning' if traffic.peak_minute.busy_pct >= traffic.minute_busy_warn_pct and traffic.peak_minute.requests >= traffic.minute_warn_min_requests else 'health-good' }}">
+                    {{ '%.1f'|format(traffic.peak_minute.seconds) }} s handler time</span>,
+                {{ traffic.peak_minute.requests }} requests
+                <br/><span class="small-text">{{ traffic.peak_minute.at.strftime('%Y-%m-%d %H:%M') }} UTC</span>
+                {% else %}
+                none yet
+                {% endif %}
+            </div>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px;">
+            <div class="table-wrapper">
+                <table>
+                    <thead><tr><th>Top user agents</th><th>Requests</th></tr></thead>
+                    <tbody>
+                        {% for user_agent, count, is_bot in traffic.top_user_agents %}
+                        <tr>
+                            <td class="small-text" style="word-break: break-all;">{{ esc(user_agent) }}{% if is_bot %} <strong>(bot)</strong>{% endif %}</td>
+                            <td>{{ count }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="table-wrapper">
+                <table>
+                    <thead><tr><th>Top routes</th><th>Requests</th></tr></thead>
+                    <tbody>
+                        {% for route, count in traffic.top_routes %}
+                        <tr><td class="small-text">{{ esc(route) }}</td><td>{{ count }}</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        <p class="small-text" style="margin: 10px 0 0 0; color: #666;">
+            Counts since {{ traffic.since.strftime('%Y-%m-%d %H:%M') }} UTC; the tables cover
+            whole hours since {{ traffic.tables_since.strftime('%Y-%m-%d %H:%M') }} UTC. Counted by
+            this worker process, so a restart or deploy starts over. Handler time runs from a
+            request's arrival to the start of its response, summed over requests (overlapping
+            requests add up). Flagged above when it reaches
+            {{ '%.0f'|format(traffic.hour_busy_warn_pct) }}% of the last hour, or
+            {{ '%.0f'|format(traffic.minute_busy_warn_pct) }}% of a minute with at least
+            {{ traffic.minute_warn_min_requests }} requests within it.
+            Many scrapers send ordinary browser strings, so "declared bots" undercounts them.
+        </p>
     </div>
 </div>
 

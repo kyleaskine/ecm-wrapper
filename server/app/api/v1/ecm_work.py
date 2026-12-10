@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi import Query as QueryParam
 from fastapi.responses import Response
 from sqlalchemy.orm import Session, Query, defer
-from sqlalchemy import and_, or_, case, func
+from sqlalchemy import and_, or_, func
 from sqlalchemy.exc import IntegrityError
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta
@@ -19,9 +19,10 @@ from ...models.residues import ECMResidue
 from ...models.projects import Project, ProjectComposite
 from ...services.t_level_calculator import TLevelCalculator
 from ...services.work_assignment import pick_and_lock_composite, UNIQUE_ACTIVE_WORK_MARKERS
+from ...utils.query_helpers import required_p1_b1_case
 from ...utils.transactions import transaction_scope, is_unique_violation
 from ...config import get_settings
-from ...constants import ECM_BOUNDS, OPTIMAL_B1_TABLE, get_b1_above_tlevel, ACTIVE_WORK_STATUSES, PENDING_RESIDUE_STATUSES
+from ...constants import ECM_BOUNDS, get_b1_above_tlevel, ACTIVE_WORK_STATUSES, PENDING_RESIDUE_STATUSES
 from ...constants import ECM_WORK_TIMEOUT_DESCRIPTION, default_ecm_claim_timeout_hours, get_stage1_b1
 
 router = APIRouter()
@@ -320,23 +321,6 @@ def _get_escalated_parameters(digit_length: int, max_b1_attempted: int) -> tuple
     return ECM_BOUNDS[-1][1], ECM_BOUNDS[-1][2], 100
 
 
-def _build_required_b1_case():
-    """
-    Build a SQL CASE expression mapping target_t_level to required B1
-    for PM1/PP1 sweeps (one step above target in the optimal B1 table).
-
-    Returns a SQLAlchemy case() expression usable in queries/filters.
-    """
-    whens = []
-    for i, (t_level, _b1) in enumerate(OPTIMAL_B1_TABLE):
-        if i + 1 < len(OPTIMAL_B1_TABLE):
-            next_b1 = OPTIMAL_B1_TABLE[i + 1][1]
-        else:
-            next_b1 = OPTIMAL_B1_TABLE[-1][1]
-        whens.append((Composite.target_t_level <= t_level, next_b1))
-    return case(*whens, else_=OPTIMAL_B1_TABLE[-1][1])
-
-
 def _pm1pp1_exists_subquery(db: Session, method_name: str, required_b1_expr):
     """
     Build a correlated EXISTS subquery checking if a composite already has
@@ -475,7 +459,7 @@ def get_p1_work(
 
         # Build SQL CASE expression: map target_t_level -> required B1
         # (one step above target in the optimal B1 table)
-        required_b1 = _build_required_b1_case()
+        required_b1 = required_p1_b1_case()
 
         # Filter to composites that still need PM1/PP1 at the required B1
         # Uses correlated NOT EXISTS against ecm_attempts (hits composite_id,method index)
@@ -516,7 +500,10 @@ def get_p1_work(
             )
 
         # Compute B1 for the assigned composite
-        computed_b1 = get_b1_above_tlevel(assigned_composite.target_t_level or 35.0)
+        # Same lookup as the filter's required_p1_b1_case(); the query
+        # excludes NULL targets, so the fallback is only for the type checker
+        target = assigned_composite.target_t_level
+        computed_b1 = get_b1_above_tlevel(target if target is not None else 35.0)
 
         # Create work assignment
         work_id = str(uuid.uuid4())
