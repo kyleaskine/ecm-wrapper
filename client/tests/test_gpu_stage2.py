@@ -621,6 +621,98 @@ class TestTLevelGpuCredit:
         tlevel.assert_not_called()
 
 
+class TestTLevelGpuPerBatch:
+    """A GPU step runs one `ecm -gpu` process per batch and submits each one,
+    so a reboot mid-step loses at most the batch in flight."""
+
+    @staticmethod
+    def _fake(batch_curves=3072):
+        fake = Mock()
+        fake.interrupted = False
+        fake.shutdown_level = 0
+        fake.graceful_shutdown_requested = False
+        fake.typed_config.programs.gmp_ecm.path = "/usr/bin/ecm"
+        fake.run_ecm_v2.side_effect = lambda cfg: FactorResult(
+            curves_run=batch_curves, success=True, exit_code=0, b2_used=1100000)
+        return fake
+
+    @staticmethod
+    def _run(fake, needed=10000, use_gpu=True):
+        # start off the t5 grid so the mocked curve count is used, not the
+        # cached t0->t20 transition
+        config = TLevelConfig(composite="1234567891011", target_t_level=20.0,
+                              start_t_level=18.3, use_gpu=use_gpu, work_id="w1")
+        with patch("lib.ecm_command.gpu_stage2_supported", return_value=True), \
+             patch("lib.ecm_math.calculate_curves_to_target_direct", return_value=needed), \
+             patch("lib.ecm_math.calculate_tlevel", return_value=21.0) as tlevel:
+            result = ECMWrapper.run_tlevel_v2(fake, config)
+        return result, tlevel
+
+    def test_each_batch_is_its_own_process_and_submission(self):
+        fake = self._fake()
+        result, tlevel = self._run(fake, needed=10000)
+        # 10000 curves at 3072 per batch -> 4 batches (rounded up, as before)
+        assert fake.run_ecm_v2.call_count == 4
+        assert all(c.args[0].curves == 1 for c in fake.run_ecm_v2.call_args_list)
+        assert fake.submit_result.call_count == 4
+        for c in fake.submit_result.call_args_list:
+            sub = c.args[0]
+            assert (sub['curves_completed'], sub['b2'], sub['work_id']) == (3072, 1100000, "w1")
+            assert 'sigma' not in sub  # keeps each batch's work hash unique
+        assert result.curves_run == 4 * 3072
+        assert tlevel.call_args.args[0] == ["3072@11000,1100000,p=3"] * 4
+
+    def test_ctrl_c_stops_after_current_batch_and_submits_it(self):
+        fake = self._fake()
+        calls = []
+
+        def batch(cfg):
+            calls.append(cfg)
+            if len(calls) == 2:
+                fake.graceful_shutdown_requested = True  # Ctrl+C during batch 2
+            return FactorResult(curves_run=3072, success=True, exit_code=0)
+        fake.run_ecm_v2.side_effect = batch
+        result, _ = self._run(fake, needed=10000)
+        assert fake.run_ecm_v2.call_count == 2
+        assert fake.submit_result.call_count == 2
+        assert result.curves_run == 6144
+
+    def test_later_batch_failure_keeps_earlier_submissions(self):
+        fake = self._fake()
+        results = iter([FactorResult(curves_run=3072, success=True, exit_code=0),
+                        FactorResult(curves_run=0, success=False, exit_code=1)])
+        fake.run_ecm_v2.side_effect = lambda cfg: next(results)
+        result, _ = self._run(fake, needed=10000)
+        assert fake.run_ecm_v2.call_count == 2
+        assert fake.submit_result.call_count == 1
+        assert result.curves_run == 3072
+        # The submitted batch counts toward the reported t-level
+        assert result.t_level_achieved == 21.0
+
+    def test_factor_with_ctrl_c_still_reports_interrupted(self):
+        fake = self._fake()
+
+        def batch(cfg):
+            fake.interrupted = True  # Ctrl+C caught by the CPU workers
+            return FactorResult(factors=["97"], sigmas=["1:5"], curves_run=40,
+                                success=True)
+        fake.run_ecm_v2.side_effect = batch
+        result, _ = self._run(fake, needed=100, use_gpu=False)
+        assert result.factors == ["97"]
+        assert result.interrupted is True
+        assert fake.submit_result.call_count == 1
+
+    def test_interrupted_cpu_step_submits_completed_curves(self):
+        fake = self._fake()
+        fake.run_ecm_v2.side_effect = lambda cfg: FactorResult(
+            curves_run=40, success=True, interrupted=True)
+        result, _ = self._run(fake, needed=100, use_gpu=False)
+        assert fake.run_ecm_v2.call_count == 1
+        assert fake.run_ecm_v2.call_args.args[0].curves == 100
+        assert fake.submit_result.call_count == 1
+        assert fake.submit_result.call_args.args[0]['curves_completed'] == 40
+
+
 class TestGpuPrimitiveCurveCount:
     @staticmethod
     def _primitive(lines, exit_code, graceful=False, **kw):

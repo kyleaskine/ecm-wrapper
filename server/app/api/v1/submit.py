@@ -26,6 +26,9 @@ from ...utils.number_utils import (
 from ...utils.transactions import transaction_scope, is_unique_violation
 
 import math
+from datetime import datetime, timedelta
+
+from ...constants import ACTIVE_WORK_STATUSES, default_ecm_claim_timeout_hours
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +315,33 @@ def _effective_work_id(db: Session, work_id: Optional[str]) -> Optional[str]:
         WorkAssignment.id == work_id
     ).first()
     return work_id if exists else None
+
+
+def _extend_assignment_on_progress(db: Session, work_id: Optional[str],
+                                   client_id: str, b1: int) -> None:
+    """
+    Push an active assignment's deadline out after an accepted submission.
+
+    Clients that submit as they go (t-level mode submits per B1 step, GPU
+    t-level per GPU batch) are demonstrably alive, but the claim was sized
+    up front from B1 alone: a t55->t60 step at B1=260M on a C288 is ~40 h of
+    GPU batches against a 24 h claim. Each submission restarts the claim
+    with the same B1 tier used when it was issued (the submitted B1, which
+    reflects the work actually running). Never shortens a deadline.
+    """
+    if not work_id:
+        return
+    assignment = db.query(WorkAssignment).filter(
+        WorkAssignment.id == work_id,
+        WorkAssignment.client_id == client_id,
+        WorkAssignment.status.in_(ACTIVE_WORK_STATUSES),
+    ).first()
+    if assignment is None:
+        return
+    new_expiry = datetime.utcnow() + timedelta(
+        hours=default_ecm_claim_timeout_hours(b1))
+    if assignment.expires_at is None or new_expiry > assignment.expires_at:
+        assignment.expires_at = new_expiry
 
 
 def _find_duplicate_attempt(
@@ -626,6 +656,11 @@ def submit_result(
                 )
             # No refresh needed: the INSERT's RETURNING already loaded id and
             # the server-default timestamps.
+
+            if result_request.method == 'ecm':
+                _extend_assignment_on_progress(
+                    db, effective_work_id, result_request.client_id,
+                    result_request.parameters.b1)
 
             # Handle factor discovery - support both single and multiple factors
             factor_status: Literal["new_factor", "known_factor", "no_factor", "duplicate"] = "no_factor"

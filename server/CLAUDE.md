@@ -147,7 +147,12 @@ an explicit B1 takes precedence; automatic stage-1 selection matches the client'
 current-t-level lookup, rather than the server's general ECM suggestion. Other
 ECM requests use the suggested B1 when no override is supplied. `timeout_days`
 is optional and remains an exact override when present (including older clients'
-one-day value). Existing assignments retain their deadlines; there is no renewal.
+one-day value). Renewal: an accepted ECM `/submit_result` carrying an active
+assignment's `work_id` (same client) restarts its claim at now + the tier for
+the submitted B1, never shortening it (`_extend_assignment_on_progress()` in
+`app/api/v1/submit.py`). Clients that submit as they go (t-level mode per
+step, GPU t-level per batch) keep their claim for as long as they make
+progress; before 2026-12 a 40 h GPU step held a 24 h claim.
 P-1/P+1 assignment defaults remain one day.
 
 ### P-1/P+1 Work (2026-02)

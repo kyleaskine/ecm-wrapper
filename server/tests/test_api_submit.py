@@ -695,6 +695,87 @@ class TestWorkIdResolution:
         assert second["attempt_id"] != first["attempt_id"]
 
 
+class TestSubmissionExtendsAssignment:
+    """An accepted ECM submission carrying an active work_id restarts the
+    assignment's claim from the submitted B1's tier, so a client that
+    submits as it goes (per t-level step / GPU batch) keeps its claim."""
+
+    PQR = TestStaleFactorSubmissions.PQR
+    _submit = TestStaleFactorSubmissions._submit
+
+    @staticmethod
+    def _set_expiry(work_id, expires_at):
+        from conftest import get_test_engine
+        from app.models.work_assignments import WorkAssignment
+        _, TestingSessionLocal = get_test_engine()
+        db = TestingSessionLocal()
+        try:
+            db.query(WorkAssignment).filter(WorkAssignment.id == work_id).update(
+                {"expires_at": expires_at})
+            db.commit()
+        finally:
+            db.close()
+
+    @staticmethod
+    def _expiry(work_id):
+        from conftest import get_test_engine
+        from app.models.work_assignments import WorkAssignment
+        _, TestingSessionLocal = get_test_engine()
+        db = TestingSessionLocal()
+        try:
+            return db.query(WorkAssignment).filter(
+                WorkAssignment.id == work_id).one().expires_at
+        finally:
+            db.close()
+
+    def test_submission_restarts_claim(self, client):
+        from datetime import datetime, timedelta
+        composite = create_composite(self.PQR)
+        work_id = create_work_assignment(composite["id"], "stale-test-client")
+        self._set_expiry(work_id, datetime.utcnow() + timedelta(hours=1))
+
+        before = datetime.utcnow()
+        response = self._submit(client, self.PQR, [], b1=260_000_000, work_id=work_id)
+
+        assert response.status_code == 200
+        # B1=260M is in the 24 h tier
+        expiry = self._expiry(work_id)
+        assert before + timedelta(hours=23, minutes=59) <= expiry
+        assert expiry <= datetime.utcnow() + timedelta(hours=24, minutes=1)
+
+    def test_larger_b1_uses_longer_tier(self, client):
+        from datetime import datetime, timedelta
+        composite = create_composite(self.PQR)
+        work_id = create_work_assignment(composite["id"], "stale-test-client")
+
+        self._submit(client, self.PQR, [], b1=850_000_000, work_id=work_id)
+
+        assert self._expiry(work_id) >= datetime.utcnow() + timedelta(hours=47)
+
+    def test_never_shortens_deadline(self, client):
+        from datetime import datetime, timedelta
+        composite = create_composite(self.PQR)
+        work_id = create_work_assignment(composite["id"], "stale-test-client")
+        far = datetime.utcnow() + timedelta(days=10)
+        self._set_expiry(work_id, far)
+
+        self._submit(client, self.PQR, [], b1=50000, work_id=work_id)
+
+        assert self._expiry(work_id) == far
+
+    def test_inactive_assignment_untouched(self, client):
+        from datetime import datetime, timedelta
+        composite = create_composite(self.PQR)
+        work_id = create_work_assignment(
+            composite["id"], "stale-test-client", status="completed")
+        past = datetime.utcnow() - timedelta(hours=2)
+        self._set_expiry(work_id, past)
+
+        assert self._submit(client, self.PQR, [], work_id=work_id).status_code == 200
+
+        assert self._expiry(work_id) == past
+
+
 class TestConcurrentSubmissionRace:
     """The pre-insert duplicate check can miss a row that another in-flight
     submission commits a moment later; the insert then hits the unique

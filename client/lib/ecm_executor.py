@@ -319,13 +319,25 @@ class ECMWrapper(BaseWrapper):
         all_factors = []
         all_sigmas = []
         total_curves = 0
-        curve_history = []  # Track B1 values and curves for t-level calculation
+        curve_history: List[str] = []  # Track B1 values and curves for t-level calculation
         # Per-batch submissions happen inside this loop, so a failure here is the
         # only signal the caller gets that the work was done but not reported.
         submission_failed = False
 
         # Progressive loop: start from start_t_level (default 0) and work up to target
         current_t_level = config.start_t_level
+        # Entries of curve_history that current_t_level accounts for. Every
+        # exit path brings current_t_level up to date if batches were added
+        # (and submitted) since: a step can end mid-way (a failed GPU batch,
+        # Ctrl+C) after earlier batches of it were credited.
+        tlevel_history_len = 0
+
+        def tlevel_now(fallback: float) -> float:
+            try:
+                return calculate_tlevel(curve_history, base_tlevel=config.start_t_level)
+            except (subprocess.CalledProcessError, ValueError, OSError):
+                return fallback
+
         step_targets = []
 
         # Build step targets (every 5 t-levels from 20 to target, plus final target)
@@ -400,180 +412,205 @@ class ECMWrapper(BaseWrapper):
 
                 self.logger.info(f"Running {curves} curves at B1={b1} (targeting t{step_target:.1f}, currently at t{current_t_level:.2f})")
 
-                # Run this batch based on execution mode
-                if config.use_two_stage:
-                    # Two-stage mode: GPU stage 1 + CPU stage 2
-                    self.logger.info(f"Using two-stage mode (GPU stage 1 + CPU stage 2) with {config.threads} workers")
-                    step_result = self.run_two_stage_v2(TwoStageConfig(
-                        composite=config.composite,
-                        b1=b1,
-                        b2=None,  # Use default B2 (B1 * 100)
-                        stage1_curves=curves,
-                        stage1_parametrization=3,  # GPU uses twisted Edwards
-                        stage2_parametrization=1,  # CPU uses Montgomery
-                        threads=config.threads,
-                        verbose=config.verbose,
-                        progress_interval=config.progress_interval,
-                        project=config.project,
-                        no_submit=True  # T-level mode handles its own submissions
-                    ))
-                elif config.use_gpu:
-                    # GPU mode: one `ecm -gpu` process runs both stages with
-                    # GMP-ECM's default B2. That is the CPU default only for
-                    # the polynomial GPU stage 2; its baby-step giant-step
-                    # fallback uses 100*B1, so the B2 that ran is parsed from
-                    # the output below. GMP-ECM rounds curves up to whole GPU
-                    # batches; t-level is computed from the curves that ran.
-                    step_result = self.run_ecm_v2(ECMConfig(
-                        composite=config.composite,
-                        b1=b1,
-                        curves=curves,
-                        parametrization=config.parametrization,
-                        threads=1,
-                        verbose=config.verbose,
-                        progress_interval=config.progress_interval,
-                        use_gpu=True,
-                        gpu_device=config.gpu_device,
-                        gpu_curves=config.gpu_curves,
-                    ))
-                elif config.threads > 1:
-                    # Multiprocess mode (CPU only)
-                    self.logger.info(f"Using multiprocess mode with {config.threads} workers")
-                    step_result = self.run_multiprocess_v2(MultiprocessConfig(
-                        composite=config.composite,
-                        b1=b1,
-                        total_curves=curves,
-                        num_processes=config.threads,
-                        parametrization=config.parametrization,
-                        verbose=config.verbose,
-                        progress_interval=config.progress_interval
-                    ))
-                else:
-                    # Single process mode
-                    step_result = self.run_ecm_v2(ECMConfig(
-                        composite=config.composite,
-                        b1=b1,
-                        curves=curves,
-                        parametrization=config.parametrization,
-                        threads=1,
-                        verbose=config.verbose,
-                        progress_interval=config.progress_interval
-                    ))
-
-                step_b2: Optional[int] = None
-                if config.use_gpu:
-                    step_b2 = step_result.b2_used
-                    if (not step_result.interrupted
-                            and (step_result.exit_code == 1
-                                 or (step_result.exit_code or 0) < 0
-                                 or (step_result.curves_run == 0 and not step_result.factors))):
-                        # Failed GPU run (out of GPU memory, device error...):
-                        # nothing is credited or submitted for this step.
-                        tail = "\n".join((step_result.raw_output or "").splitlines()[-10:])
-                        self.logger.error(
-                            f"GPU step at B1={b1} failed (exit code {step_result.exit_code}, "
-                            f"{step_result.curves_run} curves completed); stopping t-level run. "
-                            f"Last output:\n{tail}")
-                        all_factors.extend(step_result.factors)
-                        all_sigmas.extend(step_result.sigmas)
-                        break
-                    if step_b2 is not None:
-                        self.logger.info(f"GPU ran B2={step_b2} at B1={b1}")
-
-                def history_entry(n: int) -> str:
-                    """curves@b1[,b2],p=param for the t-level binary.
-
-                    Two-stage uses B1 * multiplier and GPU mode the B2 GMP-ECM
-                    reported, which can give less t-level per curve than GMP's
-                    default B2, so B2 must be included to avoid overestimating
-                    progress. Example: 100@11e6,p=3 -> t33.9 (wrong!),
-                    100@11e6,11e8,p=3 -> t32.2 (correct). Otherwise B2 is
-                    omitted and the t-level binary uses GMP's default.
-                    """
+                # GPU mode runs a step as one `ecm -gpu` process per GPU
+                # batch and submits each batch as it finishes. A step can be
+                # several batches of many hours each (t55->t60 at B1=260M on
+                # a C288: 6 batches, ~40 h); as a single process, a reboot or
+                # crash lost every finished batch, and the server's claim
+                # expired long before the one submission at the end.
+                # `-c 1` makes GMP-ECM run exactly one full batch (it rounds
+                # curves up to whole batches), so this costs no extra curves.
+                # Other modes run the step as one unit (the inner loop runs
+                # once).
+                step_curves_done = 0
+                stop_run = False
+                while True:
                     if config.use_two_stage:
-                        return f"{n}@{b1},{config.get_b2_for_b1(b1)},p=3"
-                    if step_b2 is not None:
-                        return f"{n}@{b1},{step_b2},p={config.parametrization}"
-                    return f"{n}@{b1},p={config.parametrization}"
+                        # Two-stage mode: GPU stage 1 + CPU stage 2
+                        self.logger.info(f"Using two-stage mode (GPU stage 1 + CPU stage 2) with {config.threads} workers")
+                        step_result = self.run_two_stage_v2(TwoStageConfig(
+                            composite=config.composite,
+                            b1=b1,
+                            b2=None,  # Use default B2 (B1 * 100)
+                            stage1_curves=curves,
+                            stage1_parametrization=3,  # GPU uses twisted Edwards
+                            stage2_parametrization=1,  # CPU uses Montgomery
+                            threads=config.threads,
+                            verbose=config.verbose,
+                            progress_interval=config.progress_interval,
+                            project=config.project,
+                            no_submit=True  # T-level mode handles its own submissions
+                        ))
+                    elif config.use_gpu:
+                        # One GPU batch, both stages, GMP-ECM's default B2.
+                        # That is the CPU default only for the polynomial GPU
+                        # stage 2; its baby-step giant-step fallback uses
+                        # 100*B1, so the B2 that ran is parsed from the output
+                        # below. t-level is computed from the curves that ran.
+                        step_result = self.run_ecm_v2(ECMConfig(
+                            composite=config.composite,
+                            b1=b1,
+                            curves=1,  # rounded up to one full GPU batch
+                            parametrization=config.parametrization,
+                            threads=1,
+                            verbose=config.verbose,
+                            progress_interval=config.progress_interval,
+                            use_gpu=True,
+                            gpu_device=config.gpu_device,
+                            gpu_curves=config.gpu_curves,
+                        ))
+                    elif config.threads > 1:
+                        # Multiprocess mode (CPU only)
+                        self.logger.info(f"Using multiprocess mode with {config.threads} workers")
+                        step_result = self.run_multiprocess_v2(MultiprocessConfig(
+                            composite=config.composite,
+                            b1=b1,
+                            total_curves=curves,
+                            num_processes=config.threads,
+                            parametrization=config.parametrization,
+                            verbose=config.verbose,
+                            progress_interval=config.progress_interval
+                        ))
+                    else:
+                        # Single process mode
+                        step_result = self.run_ecm_v2(ECMConfig(
+                            composite=config.composite,
+                            b1=b1,
+                            curves=curves,
+                            parametrization=config.parametrization,
+                            threads=1,
+                            verbose=config.verbose,
+                            progress_interval=config.progress_interval
+                        ))
 
-                # Check for interruption after execution: a step stopped by
-                # Ctrl+C ends the run (otherwise every remaining step would
-                # start a process only to have it interrupted at once)
-                if (self.interrupted or self.shutdown_level >= 1 or step_result.interrupted
-                        or self.graceful_shutdown_requested is True):
-                    self.logger.info("T-level execution interrupted after ECM run, returning partial results")
-                    # Still accumulate results from this batch
+                    step_b2: Optional[int] = None
+                    if config.use_gpu:
+                        step_b2 = step_result.b2_used
+                        if (not step_result.interrupted
+                                and (step_result.exit_code == 1
+                                     or (step_result.exit_code or 0) < 0
+                                     or (step_result.curves_run == 0 and not step_result.factors))):
+                            # Failed GPU run (out of GPU memory, device error...):
+                            # nothing is credited or submitted for this batch;
+                            # batches already finished were submitted.
+                            tail = "\n".join((step_result.raw_output or "").splitlines()[-10:])
+                            self.logger.error(
+                                f"GPU batch at B1={b1} failed (exit code {step_result.exit_code}, "
+                                f"{step_result.curves_run} curves completed); stopping t-level run. "
+                                f"Last output:\n{tail}")
+                            all_factors.extend(step_result.factors)
+                            all_sigmas.extend(step_result.sigmas)
+                            stop_run = True
+                            break
+                        if step_b2 is not None:
+                            self.logger.info(f"GPU ran B2={step_b2} at B1={b1}")
+
+                    def history_entry(n: int) -> str:
+                        """curves@b1[,b2],p=param for the t-level binary.
+
+                        Two-stage uses B1 * multiplier and GPU mode the B2 GMP-ECM
+                        reported, which can give less t-level per curve than GMP's
+                        default B2, so B2 must be included to avoid overestimating
+                        progress. Example: 100@11e6,p=3 -> t33.9 (wrong!),
+                        100@11e6,11e8,p=3 -> t32.2 (correct). Otherwise B2 is
+                        omitted and the t-level binary uses GMP's default.
+                        """
+                        if config.use_two_stage:
+                            return f"{n}@{b1},{config.get_b2_for_b1(b1)},p=3"
+                        if step_b2 is not None:
+                            return f"{n}@{b1},{step_b2},p={config.parametrization}"
+                        return f"{n}@{b1},p={config.parametrization}"
+
+                    # A run stopped by Ctrl+C ends the t-level run (otherwise
+                    # every remaining step would start a process only to have
+                    # it interrupted at once). Its completed curves are still
+                    # accumulated and submitted below.
+                    run_interrupted = bool(
+                        self.interrupted or self.shutdown_level >= 1 or step_result.interrupted
+                        or self.graceful_shutdown_requested is True)
+
+                    # Accumulate results
                     all_factors.extend(step_result.factors)
                     all_sigmas.extend(step_result.sigmas)
                     total_curves += step_result.curves_run
+                    step_curves_done += step_result.curves_run
 
-                    # Track partial curves in history for accurate t-level
+                    # Track curve history for t-level calculation (format: "curves@b1,b2,p=parametrization")
+                    # Two-stage mode uses GPU (p=3) for stage 1, but the full curve credit is for the combined run
+                    # For t-level calculation purposes, two-stage effectively uses p=3 parametrization
+                    effective_param = 3 if config.use_two_stage else config.parametrization
                     if step_result.curves_run > 0:
                         curve_history.append(history_entry(step_result.curves_run))
-                        try:
-                            current_t_level = calculate_tlevel(curve_history, base_tlevel=config.start_t_level)
+
+                    # Submit this run's results if enabled. A GPU batch that
+                    # found a factor in stage 1 credits 0 curves (it skipped
+                    # stage 2), but its factor must still be submitted.
+                    if not config.no_submit and (step_result.curves_run > 0 or step_result.factors):
+                        # B2 for submission: two-stage uses B1*multiplier, GPU mode
+                        # what GMP-ECM reported, else None (GMP default)
+                        submission_b2 = (config.get_b2_for_b1(b1) if config.use_two_stage
+                                         else step_b2)
+
+                        step_results = step_result.to_dict(config.composite, 'ecm')
+                        step_results['b1'] = b1
+                        step_results['b2'] = submission_b2
+                        step_results['parametrization'] = effective_param
+                        if config.work_id:
+                            step_results['work_id'] = config.work_id
+
+                        program_name = 'gmp-ecm-ecm'
+                        submit_response = self.submit_result(step_results, config.project, program_name)
+                        if not submit_response:
+                            submission_failed = True
+                            self.logger.warning(f"Failed to submit results for B1={b1}")
+
+                    # Return if factor found
+                    if step_result.factors:
+                        self.logger.info(f"Factor found after {total_curves} curves")
+                        if len(curve_history) > tlevel_history_len:
+                            current_t_level = tlevel_now(current_t_level)
+                        result = FactorResult()
+                        for factor, sigma in zip(all_factors, all_sigmas):
+                            result.add_factor(factor, sigma)
+                        result.curves_run = total_curves
+                        result.execution_time = time.time() - start_time
+                        result.success = True
+                        result.t_level_achieved = current_t_level  # Track achieved t-level
+                        result.curve_summary = self._parse_curve_history(curve_history)
+                        result.submission_failed = submission_failed
+                        # A Ctrl+C that coincided with the factor must still
+                        # stop the caller (e.g. aliquot), as before
+                        result.interrupted = self.interrupted
+                        return result
+
+                    if run_interrupted:
+                        self.logger.info("T-level execution interrupted after ECM run, returning partial results")
+                        if len(curve_history) > tlevel_history_len:
+                            current_t_level = tlevel_now(current_t_level)
+                            tlevel_history_len = len(curve_history)
                             self.logger.info(f"T-level after partial run: {current_t_level:.2f}")
-                        except (subprocess.CalledProcessError, ValueError, OSError):
-                            pass
+                        stop_run = True
+                        break
+
+                    if not config.use_gpu or step_curves_done >= curves:
+                        break
+                    self.logger.info(
+                        f"GPU batch done: {step_curves_done}/{curves} curves at B1={b1}"
+                        + ("" if config.no_submit else " (submitted)"))
+
+                if stop_run:
                     break
-
-                # Accumulate results
-                all_factors.extend(step_result.factors)
-                all_sigmas.extend(step_result.sigmas)
-                total_curves += step_result.curves_run
-
-                # Track curve history for t-level calculation (format: "curves@b1,b2,p=parametrization")
-                # Two-stage mode uses GPU (p=3) for stage 1, but the full curve credit is for the combined run
-                # For t-level calculation purposes, two-stage effectively uses p=3 parametrization
-                effective_param = 3 if config.use_two_stage else config.parametrization
-                if step_result.curves_run > 0:
-                    curve_history.append(history_entry(step_result.curves_run))
-
-                # Submit this batch's results if enabled. A GPU batch that
-                # found a factor in stage 1 credits 0 curves (it skipped stage
-                # 2), but its factor must still be submitted.
-                if not config.no_submit and (step_result.curves_run > 0 or step_result.factors):
-                    # B2 for submission: two-stage uses B1*multiplier, GPU mode
-                    # what GMP-ECM reported, else None (GMP default)
-                    submission_b2 = (config.get_b2_for_b1(b1) if config.use_two_stage
-                                     else step_b2)
-
-                    step_results = step_result.to_dict(config.composite, 'ecm')
-                    step_results['b1'] = b1
-                    step_results['b2'] = submission_b2
-                    step_results['parametrization'] = effective_param
-                    if config.work_id:
-                        step_results['work_id'] = config.work_id
-
-                    program_name = 'gmp-ecm-ecm'
-                    submit_response = self.submit_result(step_results, config.project, program_name)
-                    if not submit_response:
-                        submission_failed = True
-                        self.logger.warning(f"Failed to submit results for B1={b1}")
-
-                # Break if factor found
-                if step_result.factors:
-                    self.logger.info(f"Factor found after {total_curves} curves")
-                    # Build and return result immediately
-                    result = FactorResult()
-                    for factor, sigma in zip(all_factors, all_sigmas):
-                        result.add_factor(factor, sigma)
-                    result.curves_run = total_curves
-                    result.execution_time = time.time() - start_time
-                    result.success = True
-                    result.t_level_achieved = current_t_level  # Track achieved t-level
-                    result.curve_summary = self._parse_curve_history(curve_history)
-                    result.submission_failed = submission_failed
-                    return result
 
                 # Update current t-level after this batch
                 try:
                     current_t_level = calculate_tlevel(curve_history, base_tlevel=config.start_t_level)
+                    tlevel_history_len = len(curve_history)
                     self.logger.info(f"Current t-level: {current_t_level:.2f}")
                 except (subprocess.CalledProcessError, ValueError, OSError) as e:
                     # If t-level calculation fails (binary error, parse error), approximate it
                     self.logger.warning(f"T-level calculation failed ({type(e).__name__}), using step target: {step_target:.2f}")
                     current_t_level = step_target
+                    tlevel_history_len = len(curve_history)
 
                 # Check if we've reached overall target
                 if current_t_level >= config.target_t_level:
@@ -584,6 +621,12 @@ class ECMWrapper(BaseWrapper):
             self.logger.info("T-level execution interrupted by Ctrl+C")
             self.interrupted = True
             # Fall through to build partial result
+
+        # Credit batches added since the last t-level calculation (a GPU
+        # batch failed, or Ctrl+C escaped, part way through a step)
+        if len(curve_history) > tlevel_history_len:
+            current_t_level = tlevel_now(current_t_level)
+            self.logger.info(f"T-level after partial step: {current_t_level:.2f}")
 
         # Build final FactorResult
         result = FactorResult()

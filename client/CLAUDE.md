@@ -245,8 +245,14 @@ could not run is retried).
   reports an explicit B2 as `b2_used`.
 - **Both stages on the GPU**: explicit `--gpu` *without*
   `--two-stage`/`--multiprocess`/`--stage1-only`/`--stage2-only`
-  (`resolve_gpu_both()`) — `TLevelConfig.use_gpu` makes each t-level step one
-  `ecm -gpu` process with GMP-ECM's default B2; auto-work B1/B2 mode passes
+  (`resolve_gpu_both()`) — `TLevelConfig.use_gpu` runs each t-level step as
+  one `ecm -gpu -c 1` process **per GPU batch** (GMP-ECM rounds `-c` up to one
+  full batch, so no extra curves) with GMP-ECM's default B2, submitting each
+  batch as it finishes (2026-12: a single process per step lost ~31 GPU-hours
+  of finished batches to a reboot, and outlived its 24 h claim; each
+  submission now also renews the claim server-side). A first Ctrl+C stops
+  after the current batch. Any t-level run interrupted after completing
+  curves submits them (it used to drop them); auto-work B1/B2 mode passes
   `use_gpu` to `ECMConfig`. Strictly sequential, never pipelined. Interactive
   menu option [3] "GPU Full". A failed GPU step (exit 1, or no curves
   completed) stops the t-level run without crediting or submitting it.
