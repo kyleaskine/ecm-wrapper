@@ -4,12 +4,12 @@ Centralizes frequently-used queries for composites, work assignments, and relate
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Optional, Any, List, Dict
+from typing import Optional, Any, List, Dict, Tuple
 
-from sqlalchemy import and_, desc, func, distinct, ColumnElement
+from sqlalchemy import and_, case, desc, func, distinct, ColumnElement
 from sqlalchemy.orm import Session, joinedload
 
-from ..constants import ACTIVE_WORK_STATUSES, PENDING_RESIDUE_STATUSES
+from ..constants import ACTIVE_WORK_STATUSES, OPTIMAL_B1_TABLE, PENDING_RESIDUE_STATUSES
 
 
 @dataclass
@@ -82,6 +82,26 @@ def calculate_pagination(offset: int, limit: int, total: int) -> PaginationMetad
         offset=offset,
         total=total
     )
+
+
+def required_p1_b1_case():
+    """
+    SQL CASE expression mapping a composite's target_t_level to the B1 that
+    P-1/P+1 sweeps require: one step above the target in the optimal B1
+    table, as get_b1_above_tlevel() computes it in Python.
+
+    Returns a SQLAlchemy case() expression usable in queries/filters.
+    """
+    from ..models.composites import Composite
+
+    whens = []
+    for i, (t_level, _b1) in enumerate(OPTIMAL_B1_TABLE):
+        if i + 1 < len(OPTIMAL_B1_TABLE):
+            next_b1 = OPTIMAL_B1_TABLE[i + 1][1]
+        else:
+            next_b1 = OPTIMAL_B1_TABLE[-1][1]
+        whens.append((Composite.target_t_level <= t_level, next_b1))
+    return case(*whens, else_=OPTIMAL_B1_TABLE[-1][1])
 
 
 def get_recent_work_assignments(
@@ -242,12 +262,52 @@ def get_recent_attempts(db: Session, limit: int = 100, method: Optional[str] = N
     return query.order_by(desc(ECMAttempt.created_at)).limit(limit).all()
 
 
+# Newest attempts scanned first when looking for recently worked composites
+# without a filter. The newest 5,000 production attempts covered 2,089
+# composites (2026-11), so one pass serves a 50-row page.
+RECENT_ATTEMPTS_WINDOW = 5000
+
+
+def _recent_composite_ids(db: Session, count: int) -> List[int]:
+    """The `count` most recently worked composites, newest first.
+
+    Same result as grouping every attempt by composite and sorting on the
+    newest, but reads only the newest attempts: an index-only scan of
+    ix_ecm_attempts_created_composite. A composite's newest attempt is in the
+    window whenever any of its attempts is newer than the window's oldest, so
+    once the window holds `count` composites they are the top `count`, with
+    their true latest times. The window doubles until it does, or until it
+    covers the whole table.
+    """
+    from ..models.attempts import ECMAttempt
+
+    window = max(RECENT_ATTEMPTS_WINDOW, count * 10)
+    while True:
+        # Ordered like the tie-break below, so attempts tied at the window's
+        # edge are kept or dropped consistently (a backward index scan still)
+        recent = db.query(
+            ECMAttempt.composite_id, ECMAttempt.created_at
+        ).order_by(
+            desc(ECMAttempt.created_at), desc(ECMAttempt.composite_id)
+        ).limit(window).subquery()
+        latest = func.max(recent.c.created_at)
+        ids = [row[0] for row in db.query(recent.c.composite_id).group_by(
+            recent.c.composite_id
+        ).order_by(desc(latest), desc(recent.c.composite_id)).limit(count).all()]
+        if len(ids) == count:
+            return ids
+        scanned = db.query(func.count()).select_from(recent).scalar() or 0
+        if scanned < window:  # the window covered every attempt
+            return ids
+        window *= 2
+
+
 def get_aggregated_attempts(
     db: Session, limit: int = 50, offset: int = 0,
     method: Optional[str] = None, priority: Optional[int] = None,
     client_id: Optional[str] = None, attempts_per_composite: int = 25,
-    project_id: Optional[int] = None
-):
+    project_id: Optional[int] = None, with_total: bool = True
+) -> Tuple[List[Dict[str, Any]], Optional[int]]:
     """
     Get recent ECM attempts aggregated by composite.
 
@@ -257,58 +317,65 @@ def get_aggregated_attempts(
     - Factor count
     - List of recent individual attempts for expansion (limited per composite)
 
+    Composites are ordered by their newest attempt, newest first. With a
+    client_id or method filter, only that client's or method's attempts
+    count, for the ordering, the stats and the detail rows alike.
+
     Args:
         db: Database session
         limit: Maximum number of composites to return
         offset: Number of composites to skip (for pagination)
         method: Filter by method (ecm, pm1, pp1, etc.)
         priority: Filter by composite priority level
-        client_id: Filter to composites where this client has attempts
+        client_id: Only this client's attempts
         attempts_per_composite: Max detail attempts to load per composite
+            (0 skips the detail rows)
         project_id: Filter to composites belonging to this project
+        with_total: Count all matching composites, for pagination. The
+            count reads every matching attempt, so callers that do not
+            paginate pass False.
 
     Returns:
-        Tuple of (list of dicts with aggregated attempt data, total composite count)
+        Tuple of (list of dicts with aggregated attempt data, total composite
+        count, or None when with_total is False)
     """
     from ..models.attempts import ECMAttempt
     from ..models.composites import Composite
     from ..models.factors import Factor
     from ..models.projects import ProjectComposite
 
-    # Query 1: Get composite IDs with recent attempts, ordered by most recent activity
-    query = db.query(
-        ECMAttempt.composite_id,
-        func.max(ECMAttempt.created_at).label('latest_attempt')
-    )
-
-    # Join with Composite table if filtering by priority or project
-    if priority is not None or project_id is not None:
-        query = query.join(Composite)
-        if priority is not None:
-            query = query.filter(Composite.priority == priority)
-        if project_id is not None:
-            query = query.join(
-                ProjectComposite,
-                and_(ProjectComposite.composite_id == Composite.id,
-                     ProjectComposite.project_id == project_id)
-            )
-
-    if client_id:
-        query = query.filter(ECMAttempt.client_id == client_id)
-
-    query = query.group_by(ECMAttempt.composite_id)
-
+    # Filters on the attempts themselves; they apply to every query below
+    attempt_filters: List[ColumnElement[bool]] = []
     if method:
-        query = query.filter(ECMAttempt.method == method)
+        attempt_filters.append(ECMAttempt.method == method)
+    if client_id:
+        attempt_filters.append(ECMAttempt.client_id == client_id)
 
-    ordered_query = query.order_by(desc('latest_attempt'))
-
-    # Get total count for pagination
-    total = ordered_query.count()
-
-    # Apply pagination
-    composite_id_rows = ordered_query.offset(offset).limit(limit).all()
-    composite_ids = [row[0] for row in composite_id_rows]
+    # Query 1: composite IDs, ordered by most recent activity
+    total: Optional[int] = None
+    if not attempt_filters and priority is None and project_id is None:
+        composite_ids = _recent_composite_ids(db, offset + limit)[offset:]
+        if with_total:
+            total = db.query(func.count(distinct(ECMAttempt.composite_id))).scalar() or 0
+    else:
+        query = db.query(ECMAttempt.composite_id).filter(*attempt_filters)
+        if priority is not None or project_id is not None:
+            query = query.join(Composite)
+            if priority is not None:
+                query = query.filter(Composite.priority == priority)
+            if project_id is not None:
+                query = query.join(
+                    ProjectComposite,
+                    and_(ProjectComposite.composite_id == Composite.id,
+                         ProjectComposite.project_id == project_id)
+                )
+        if with_total:
+            total = query.with_entities(
+                func.count(distinct(ECMAttempt.composite_id))
+            ).scalar() or 0
+        composite_ids = [row[0] for row in query.group_by(ECMAttempt.composite_id).order_by(
+            desc(func.max(ECMAttempt.created_at)), desc(ECMAttempt.composite_id)
+        ).offset(offset).limit(limit).all()]
 
     if not composite_ids:
         return [], total
@@ -318,7 +385,7 @@ def get_aggregated_attempts(
     composites_by_id = {c.id: c for c in composites}
 
     # Query 3: Aggregate stats in SQL (no ORM object loading needed)
-    agg_query = db.query(
+    agg_rows = db.query(
         ECMAttempt.composite_id,
         func.count(ECMAttempt.id).label('attempt_count'),
         func.coalesce(func.sum(ECMAttempt.curves_completed), 0).label('total_curves'),
@@ -326,32 +393,30 @@ def get_aggregated_attempts(
         func.min(ECMAttempt.created_at).label('earliest_attempt'),
         func.max(ECMAttempt.created_at).label('latest_attempt'),
     ).filter(
-        ECMAttempt.composite_id.in_(composite_ids)
-    )
-    if method:
-        agg_query = agg_query.filter(ECMAttempt.method == method)
-    agg_rows = agg_query.group_by(ECMAttempt.composite_id).all()
+        ECMAttempt.composite_id.in_(composite_ids), *attempt_filters
+    ).group_by(ECMAttempt.composite_id).all()
     stats_by_composite = {row.composite_id: row for row in agg_rows}
 
-    # Query 4: Recent attempts for expandable detail rows (limited)
-    # Cap total loaded attempts to avoid memory issues on large datasets.
-    # Most recent attempts across all composites - simple and fast.
-    max_detail_attempts = limit * attempts_per_composite
-    attempts_query = db.query(ECMAttempt).filter(
-        ECMAttempt.composite_id.in_(composite_ids)
-    )
-    if method:
-        attempts_query = attempts_query.filter(ECMAttempt.method == method)
-    detail_attempts = attempts_query.order_by(
-        desc(ECMAttempt.created_at)
-    ).limit(max_detail_attempts).all()
-
-    # Group detail attempts by composite_id
-    attempts_by_composite: dict[int, list] = {}
-    for attempt in detail_attempts:
-        if attempt.composite_id not in attempts_by_composite:
-            attempts_by_composite[attempt.composite_id] = []
-        attempts_by_composite[attempt.composite_id].append(attempt)
+    # Query 4: the newest attempts_per_composite attempts of each composite,
+    # for the expandable detail rows
+    attempts_by_composite: Dict[int, List[Any]] = {}
+    if attempts_per_composite > 0:
+        newest_first: Tuple[Any, ...] = (desc(ECMAttempt.created_at), desc(ECMAttempt.id))
+        ranked = db.query(
+            ECMAttempt.id.label('id'),
+            func.row_number().over(
+                partition_by=ECMAttempt.composite_id, order_by=newest_first
+            ).label('rank')
+        ).filter(
+            ECMAttempt.composite_id.in_(composite_ids), *attempt_filters
+        ).subquery()
+        detail_attempts = db.query(ECMAttempt).join(
+            ranked, ranked.c.id == ECMAttempt.id
+        ).filter(
+            ranked.c.rank <= attempts_per_composite
+        ).order_by(*newest_first).all()
+        for attempt in detail_attempts:
+            attempts_by_composite.setdefault(attempt.composite_id, []).append(attempt)
 
     # Query 5: Factor counts per composite (templates only need the count)
     factor_count_rows = db.query(

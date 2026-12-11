@@ -2,8 +2,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
 from slowapi import Limiter
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, func, case, distinct
-from typing import Any, List, Optional
+from sqlalchemy import and_, desc, func, case, distinct
+from typing import Any, Dict, List, Optional
 from datetime import datetime, timedelta
 
 from ...database import get_db
@@ -12,12 +12,18 @@ from ...models import Composite, ECMAttempt, Factor
 from ...models.projects import Project, ProjectComposite
 from ...services.composites import CompositeService
 from ...templates import templates
-from ...utils.query_helpers import get_aggregated_attempts, prefetch_factor_counts_for_attempts, get_residues_filtered, calculate_pagination
-from ...constants import get_b1_above_tlevel
+from ...utils.query_helpers import (
+    get_aggregated_attempts, prefetch_factor_counts_for_attempts, get_residues_filtered,
+    calculate_pagination, required_p1_b1_case,
+)
 from ...rate_limit import get_real_client_ip
 
 router = APIRouter()
 limiter = Limiter(key_func=get_real_client_ip)
+
+# Upper bound on pagination offsets that reach SQL: OFFSET, and the
+# recent-attempts window /curves sizes from offset + limit, are bigints
+MAX_OFFSET = 10_000_000
 
 @router.get("/", response_class=HTMLResponse)
 def dashboard(
@@ -45,7 +51,8 @@ def dashboard(
 
     # Get recent attempts (aggregated by composite), filtered by priority/project
     # attempts_per_composite=0 skips loading individual rows — those are lazy-loaded on expand
-    attempts, _ = get_aggregated_attempts(db, limit=50, priority=priority, project_id=project, attempts_per_composite=0)
+    attempts, _ = get_aggregated_attempts(db, limit=50, priority=priority, project_id=project,
+                                          attempts_per_composite=0, with_total=False)
 
     # Get recent factors (limited for main page), filtered by project
     factors_query = db.query(Factor)
@@ -69,33 +76,43 @@ def dashboard(
         factor_attempts = db.query(ECMAttempt).filter(ECMAttempt.id.in_(factor_attempt_ids)).all()
         factor_attempts_by_id = {a.id: a for a in factor_attempts}
 
-    # Build summary stats (filtered by priority/project if specified)
-    stats_query = db.query(Composite)
+    # Build summary stats (filtered by priority/project if specified), both
+    # composite counts in one pass
+    stats_query = db.query(
+        func.count(Composite.id),
+        func.count(Composite.id).filter(Composite.is_fully_factored == True),
+    )
     if priority is not None:
         stats_query = stats_query.filter(Composite.priority == priority)
     if project is not None:
         stats_query = stats_query.join(
             ProjectComposite, ProjectComposite.composite_id == Composite.id
         ).filter(ProjectComposite.project_id == project)
+    total_composites, fully_factored = stats_query.one()
 
-    total_composites = stats_query.count()
-    fully_factored = stats_query.filter(Composite.is_fully_factored == True).count()
-
-    # Total attempts - need to join through composites if filtering by priority/project
-    # Count ids, not entities: Query.count() on the entity selects every
-    # column (raw_output included) in a subquery
-    attempts_query = db.query(func.count(ECMAttempt.id)).select_from(ECMAttempt).filter(
-        ECMAttempt.superseded_by.is_(None)
-    )
-    if priority is not None or project is not None:
-        attempts_query = attempts_query.join(Composite)
+    # Total unsuperseded attempts. Count ids, not entities: Query.count() on
+    # the entity selects every column (raw_output included) in a subquery
+    if priority is None and project is None:
+        # All attempts minus superseded ones: two index-only counts instead
+        # of a scan of the whole table, in one statement so both see the
+        # same snapshot
+        all_attempts = db.query(func.count()).select_from(ECMAttempt).scalar_subquery()
+        superseded = db.query(func.count()).select_from(ECMAttempt).filter(
+            ECMAttempt.superseded_by.isnot(None)
+        ).scalar_subquery()
+        total_attempts = db.query(all_attempts - superseded).scalar() or 0
+    else:
+        # Need to join through composites when filtering by priority/project
+        attempts_query = db.query(func.count(ECMAttempt.id)).select_from(ECMAttempt).filter(
+            ECMAttempt.superseded_by.is_(None)
+        ).join(Composite)
         if priority is not None:
             attempts_query = attempts_query.filter(Composite.priority == priority)
         if project is not None:
             attempts_query = attempts_query.join(
                 ProjectComposite, ProjectComposite.composite_id == Composite.id
             ).filter(ProjectComposite.project_id == project)
-    total_attempts = attempts_query.scalar() or 0
+        total_attempts = attempts_query.scalar() or 0
 
     # Total factors count (filtered by project if specified)
     factors_count_query = db.query(Factor)
@@ -293,7 +310,7 @@ def p1_testing_status(
     request: Request,
     db: Session = Depends(get_db),
     limit: int = Query(200, ge=1, le=500, description="Composites per page"),
-    offset: int = Query(0, ge=0, description="Pagination offset"),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Pagination offset"),
     min_target_tlevel: Optional[float] = Query(None, ge=0, description="Minimum target t-level"),
     max_target_tlevel: Optional[float] = Query(None, ge=0, description="Maximum target t-level"),
     status_filter: Optional[str] = Query(None, description="Filter by P1 status: none, pm1_only, pp1_only, complete")
@@ -314,116 +331,85 @@ def p1_testing_status(
     if max_target_tlevel is not None:
         base_filter.append(Composite.target_t_level <= max_target_tlevel)
 
-    # Select only the columns needed (avoids loading huge number/current_composite text)
-    all_composites = db.query(
+    # P-1/P+1 coverage per composite: one grouped pass over the pm1/pp1
+    # attempts (an index-only scan of ix_ecm_attempts_p1_coverage), joined to
+    # the composites, so counting, filtering and paging all happen in SQL
+    p1 = db.query(
+        ECMAttempt.composite_id.label('composite_id'),
+        func.max(case((ECMAttempt.method == 'pm1', ECMAttempt.b1))).label('pm1_max_b1'),
+        func.sum(case((ECMAttempt.method == 'pm1', ECMAttempt.curves_completed))).label('pm1_curves'),
+        func.max(case((ECMAttempt.method == 'pp1', ECMAttempt.b1))).label('pp1_max_b1'),
+        func.sum(case((ECMAttempt.method == 'pp1', ECMAttempt.curves_completed))).label('pp1_curves'),
+    ).filter(
+        ECMAttempt.method.in_(('pm1', 'pp1'))
+    ).group_by(ECMAttempt.composite_id).subquery()
+
+    required_b1 = required_p1_b1_case()
+    pm1_max_b1 = func.coalesce(p1.c.pm1_max_b1, 0)
+    pp1_max_b1 = func.coalesce(p1.c.pp1_max_b1, 0)
+    pm1_done = pm1_max_b1 >= required_b1
+    pp1_done = pp1_max_b1 >= required_b1
+
+    def with_coverage(query):
+        return query.select_from(Composite).outerjoin(
+            p1, p1.c.composite_id == Composite.id
+        ).filter(*base_filter)
+
+    # Summary over every composite in range, whatever the status filter
+    (total_composites, pm1_complete_count, pp1_complete_count, both_complete_count,
+     total_pm1_curves, total_pp1_curves) = with_coverage(db.query(
+        func.count(Composite.id),
+        func.count(Composite.id).filter(pm1_done),
+        func.count(Composite.id).filter(pp1_done),
+        func.count(Composite.id).filter(and_(pm1_done, pp1_done)),
+        func.coalesce(func.sum(p1.c.pm1_curves), 0),
+        func.coalesce(func.sum(p1.c.pp1_curves), 0),
+    )).one()
+    neither_count = total_composites - pm1_complete_count - pp1_complete_count + both_complete_count
+
+    # Status filter; any other value shows every composite
+    status_conditions = {
+        'none': (and_(~pm1_done, ~pp1_done), neither_count),
+        'pm1_only': (and_(pm1_done, ~pp1_done), pm1_complete_count - both_complete_count),
+        'pp1_only': (and_(pp1_done, ~pm1_done), pp1_complete_count - both_complete_count),
+        'complete': (and_(pm1_done, pp1_done), both_complete_count),
+    }
+    page_query = with_coverage(db.query(
         Composite.id,
         Composite.digit_length,
         Composite.target_t_level,
-    ).filter(
-        *base_filter
-    ).order_by(Composite.target_t_level.asc()).all()
+        required_b1.label('required_b1'),
+        pm1_max_b1.label('pm1_max_b1'),
+        pp1_max_b1.label('pp1_max_b1'),
+        func.coalesce(p1.c.pm1_curves, 0).label('pm1_curves'),
+        func.coalesce(p1.c.pp1_curves, 0).label('pp1_curves'),
+    ))
+    total = total_composites
+    if status_filter in status_conditions:
+        condition, total = status_conditions[status_filter]
+        page_query = page_query.filter(condition)
+    rows = page_query.order_by(
+        Composite.target_t_level.asc(), Composite.id.asc()
+    ).offset(offset).limit(limit).all()
 
-    # Pre-compute PM1/PP1 coverage for all composites
-    composite_ids = [c.id for c in all_composites]
-
-    # Get max B1 for PM1/PP1 attempts per composite
-    pm1_max_b1 = {}
-    pp1_max_b1 = {}
-    pm1_curves = {}
-    pp1_curves = {}
-
-    if composite_ids:
-        # PM1 stats
-        pm1_stats = db.query(
-            ECMAttempt.composite_id,
-            func.max(ECMAttempt.b1).label('max_b1'),
-            func.sum(ECMAttempt.curves_completed).label('total_curves')
-        ).filter(
-            ECMAttempt.composite_id.in_(composite_ids),
-            ECMAttempt.method == 'pm1'
-        ).group_by(ECMAttempt.composite_id).all()
-
-        for composite_id, max_b1, total_curves in pm1_stats:
-            pm1_max_b1[composite_id] = max_b1 or 0
-            pm1_curves[composite_id] = int(total_curves or 0)
-
-        # PP1 stats
-        pp1_stats = db.query(
-            ECMAttempt.composite_id,
-            func.max(ECMAttempt.b1).label('max_b1'),
-            func.sum(ECMAttempt.curves_completed).label('total_curves')
-        ).filter(
-            ECMAttempt.composite_id.in_(composite_ids),
-            ECMAttempt.method == 'pp1'
-        ).group_by(ECMAttempt.composite_id).all()
-
-        for composite_id, max_b1, total_curves in pp1_stats:
-            pp1_max_b1[composite_id] = max_b1 or 0
-            pp1_curves[composite_id] = int(total_curves or 0)
-
-    # Build composite data with P1 coverage info
-    composite_data = []
-    pm1_complete_count = 0
-    pp1_complete_count = 0
-    both_complete_count = 0
-    neither_count = 0
-    total_pm1_curves = 0
-    total_pp1_curves = 0
-
-    for comp in all_composites:
-        required_b1 = get_b1_above_tlevel(comp.target_t_level or 35.0)
-        comp_pm1_max = pm1_max_b1.get(comp.id, 0)
-        comp_pp1_max = pp1_max_b1.get(comp.id, 0)
-        comp_pm1_curves = pm1_curves.get(comp.id, 0)
-        comp_pp1_curves = pp1_curves.get(comp.id, 0)
-
-        pm1_done = comp_pm1_max >= required_b1
-        pp1_done = comp_pp1_max >= required_b1
-
-        # Update summary stats
-        total_pm1_curves += comp_pm1_curves
-        total_pp1_curves += comp_pp1_curves
-
-        if pm1_done:
-            pm1_complete_count += 1
-        if pp1_done:
-            pp1_complete_count += 1
-        if pm1_done and pp1_done:
-            both_complete_count += 1
-        if not pm1_done and not pp1_done:
-            neither_count += 1
-
-        # Determine coverage score for sorting (0=none, 1=one, 2=both)
-        coverage_score = (1 if pm1_done else 0) + (1 if pp1_done else 0)
-
-        # Apply status filter
-        if status_filter:
-            if status_filter == 'none' and (pm1_done or pp1_done):
-                continue
-            if status_filter == 'pm1_only' and not (pm1_done and not pp1_done):
-                continue
-            if status_filter == 'pp1_only' and not (pp1_done and not pm1_done):
-                continue
-            if status_filter == 'complete' and not (pm1_done and pp1_done):
-                continue
-
-        composite_data.append({
-            'id': comp.id,
-            'digit_length': comp.digit_length,
-            'target_t_level': comp.target_t_level,
-            'required_b1': required_b1,
-            'pm1_done': pm1_done,
-            'pp1_done': pp1_done,
-            'pm1_max_b1': comp_pm1_max,
-            'pp1_max_b1': comp_pp1_max,
-            'pm1_curves': comp_pm1_curves,
-            'pp1_curves': comp_pp1_curves,
-            'coverage_score': coverage_score,
+    paginated_composites = []
+    for row in rows:
+        row_pm1_done = row.pm1_max_b1 >= row.required_b1
+        row_pp1_done = row.pp1_max_b1 >= row.required_b1
+        paginated_composites.append({
+            'id': row.id,
+            'digit_length': row.digit_length,
+            'target_t_level': row.target_t_level,
+            'required_b1': row.required_b1,
+            'pm1_done': row_pm1_done,
+            'pp1_done': row_pp1_done,
+            'pm1_max_b1': row.pm1_max_b1,
+            'pp1_max_b1': row.pp1_max_b1,
+            'pm1_curves': row.pm1_curves,
+            'pp1_curves': row.pp1_curves,
+            # Coverage score for sorting (0=none, 1=one, 2=both)
+            'coverage_score': int(row_pm1_done) + int(row_pp1_done),
         })
-
-    # Apply pagination to filtered results
-    total = len(composite_data)
-    paginated_composites = composite_data[offset:offset + limit]
 
     # Calculate pagination metadata
     page = (offset // limit) + 1 if limit > 0 else 1
@@ -432,7 +418,6 @@ def p1_testing_status(
     showing_to = min(offset + limit, total)
 
     # Summary stats
-    total_composites = len(all_composites)
     summary = {
         'total': total_composites,
         'pm1_complete': pm1_complete_count,
@@ -443,8 +428,9 @@ def p1_testing_status(
         'pp1_pct': (pp1_complete_count / total_composites * 100) if total_composites > 0 else 0,
         'both_pct': (both_complete_count / total_composites * 100) if total_composites > 0 else 0,
         'neither_pct': (neither_count / total_composites * 100) if total_composites > 0 else 0,
-        'total_pm1_curves': total_pm1_curves,
-        'total_pp1_curves': total_pp1_curves,
+        # sum() of the per-composite sums is numeric (Decimal) in PostgreSQL
+        'total_pm1_curves': int(total_pm1_curves),
+        'total_pp1_curves': int(total_pp1_curves),
     }
 
     return templates.TemplateResponse(request, "public/p1_testing_status.html", {
@@ -626,18 +612,22 @@ def recent_curves(
     request: Request,
     db: Session = Depends(get_db),
     limit: int = Query(50, ge=1, le=200, description="Results per page"),
-    offset: int = Query(0, ge=0, description="Pagination offset"),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Pagination offset"),
     client_id: Optional[str] = Query(None, description="Filter by client ID"),
     group_by_composite: bool = Query(True, description="Group curves by composite")
 ):
     """
     Public page showing recent ECM curves with filtering and pagination.
     """
+    # Aggregated rows (dicts) when grouped, else ECMAttempt rows
+    attempts: List[Any]
+    factor_counts_by_attempt: Dict[int, int]
     if group_by_composite:
         # SQL-level pagination and filtering - no large in-memory loads
-        attempts, total = get_aggregated_attempts(
+        aggregated, composite_count = get_aggregated_attempts(
             db, limit=limit, offset=offset, client_id=client_id
         )
+        attempts, total = aggregated, composite_count or 0  # counted: with_total defaults to True
 
         # Pre-fetch factor counts for attempt detail rows (eliminates N+1 queries in template)
         factor_counts_by_attempt = prefetch_factor_counts_for_attempts(db, attempts)
@@ -771,19 +761,24 @@ def leaderboard(
     """
     since = datetime.utcnow() - timedelta(days=days)
 
-    # Top contributors by curves
-    top_by_curves = db.query(
+    # Curves per client over the period, in one pass: the top contributors,
+    # the period's total and the active client count all come from it
+    curves_by_client = db.query(
         ECMAttempt.client_id,
-        func.sum(ECMAttempt.curves_completed).label('total_curves'),
+        func.coalesce(func.sum(ECMAttempt.curves_completed), 0).label('total_curves'),
         func.count(ECMAttempt.id).label('attempt_count'),
         func.max(ECMAttempt.created_at).label('last_active')
     ).filter(
         ECMAttempt.created_at >= since,
-        ECMAttempt.client_id.isnot(None),
         ECMAttempt.superseded_by.is_(None)
-    ).group_by(ECMAttempt.client_id).order_by(
-        desc('total_curves')
-    ).limit(25).all()
+    ).group_by(ECMAttempt.client_id).all()
+    clients_by_curves = sorted(
+        (row for row in curves_by_client if row.client_id is not None),
+        key=lambda row: (-row.total_curves, row.client_id)
+    )
+    top_by_curves = clients_by_curves[:25]
+    total_curves_period = sum(row.total_curves for row in curves_by_client)
+    active_clients = len(clients_by_curves)
 
     # Top contributors by factors found
     top_by_factors = db.query(
@@ -800,18 +795,8 @@ def leaderboard(
     ).limit(25).all()
 
     # Recent activity stats
-    total_curves_period = db.query(func.sum(ECMAttempt.curves_completed)).filter(
-        ECMAttempt.created_at >= since,
-        ECMAttempt.superseded_by.is_(None)
-    ).scalar() or 0
-
     total_factors_period = db.query(func.count(Factor.id)).filter(
         Factor.created_at >= since
-    ).scalar() or 0
-
-    active_clients = db.query(func.count(distinct(ECMAttempt.client_id))).filter(
-        ECMAttempt.created_at >= since,
-        ECMAttempt.superseded_by.is_(None)
     ).scalar() or 0
 
     # Activity by day (last 14 days for chart) - 2 queries instead of 28

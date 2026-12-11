@@ -148,3 +148,14 @@ def get_residue_manager():
     """
     from .services.residue_manager import ResidueManager
     return ResidueManager()
+
+
+def get_traffic_monitor():
+    """
+    Dependency for the public-page traffic monitor.
+
+    Returns the process-wide TrafficMonitor that PublicTrafficMiddleware
+    records into (looked up on each call, so tests can replace it).
+    """
+    from .services import traffic_monitor
+    return traffic_monitor.traffic_monitor

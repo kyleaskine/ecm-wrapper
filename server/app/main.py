@@ -18,6 +18,8 @@ from starlette.types import ExceptionHandler
 from .config import get_settings
 from .dependencies import AdminAuthRedirect
 from .api.v1.router import v1_router
+from .services.memory_watch import MemoryWatchMiddleware
+from .services.traffic_monitor import PublicTrafficMiddleware
 from .utils.html_helpers import get_unauthorized_redirect_html
 
 
@@ -111,6 +113,14 @@ app.add_middleware(
 # Add timeout middleware to prevent slow requests from tying up resources
 # 60 second timeout is generous but prevents runaway requests
 app.add_middleware(TimeoutMiddleware, timeout_seconds=60)
+
+# Log any request during which the process's memory grew by 50 MB or more
+# (PERFORMANCE_PLAN.md item 7)
+app.add_middleware(MemoryWatchMiddleware)
+
+# Time public dashboard requests for the admin dashboard's crawler-load panel.
+# Added last, so it is outermost and its timings include the timeout layer
+app.add_middleware(PublicTrafficMiddleware)
 
 # Include API routers
 app.include_router(v1_router, prefix="/api")
