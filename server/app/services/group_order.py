@@ -91,6 +91,14 @@ class GroupOrderCalculator:
                     pass
             sigma_value = parts[1]
 
+        if parametrization == 4:
+            # -param 4 (twisted Edwards, torsion Z/6; GMP-ECM gpu-stage1-dynamic)
+            # builds its curve differently from 0-3; FindGroupOrder has no
+            # construction for it, and treating it as 3 would store a wrong
+            # group order. Skipped until that is added.
+            logger.info("Group order not calculated for param 4 (no curve construction yet)")
+            return None
+
         # Validate parametrization
         if parametrization not in [0, 1, 2, 3]:
             logger.warning(

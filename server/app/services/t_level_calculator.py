@@ -452,6 +452,15 @@ class TLevelCalculator:
         try:
             curve_strings = []
             for (b1, b2, param), curves in aggregated_curves.items():
+                if param == t_level_library.PARAM_EDWARDS_Z6:
+                    # The 0.9.6 binary has no model for -param 4 (it would
+                    # exit 1 and freeze the composite's t-level). Param 0
+                    # differs only in smoothness (1.0 vs 1.268): about 3.5%
+                    # more curves per t-level, so this slightly undercounts.
+                    logger.warning(
+                        f"t-level binary cannot model param 4; crediting "
+                        f"{curves}@{b1} as param 0 (slight undercount)")
+                    param = 0
                 # Format: curves@B1[,B2],p=param
                 # Format numbers to avoid decimals in scientific notation (use 11e7 not 1.1e+08)
                 b1_str = self._format_number_for_tlevel(b1)

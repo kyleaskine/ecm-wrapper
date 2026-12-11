@@ -51,6 +51,10 @@ programs:
     max_batch: 3072
     pm1_b1: 2900000000
     pp1_b1: 2900000000
+    # gpu:
+    #   param: 3  # Pin GPU stage 1 to -param 3 or 4. Default (unset): 4 on GMP-ECM
+    #             # builds that have it (gpu-stage1-dynamic, twisted Edwards Z/6),
+    #             # else 3. Param 4 needs ~0.81x the curves of 3 per t-level.
 
   yafu:
     path: yafu  # Will use system PATH

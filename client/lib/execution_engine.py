@@ -417,6 +417,7 @@ class CompositeExecutionEngine:
             result.curves_run = curves_completed
             result.execution_time = time.time() - start_time
             result.success = len(all_factors) > 0
+            result.parametrization = stage1_result.get('parametrization') if stage1_result else None
 
             # Check if execution was gracefully shutdown
             if self.wrapper.shutdown_level >= 1:
@@ -498,6 +499,7 @@ class CompositeExecutionEngine:
         result.curves_run = prim_result.get('curves_completed', 0)
         result.execution_time = time.time() - start_time
         result.success = len(result.factors) > 0
+        result.parametrization = prim_result.get('parametrization')
         result.raw_output = prim_result.get('raw_output')
         result.interrupted = prim_result.get('interrupted', False)
         return result
@@ -744,6 +746,7 @@ class CompositeExecutionEngine:
                         curves=batch.curves,
                         residue_file=residue_file,
                         use_gpu=True,
+                        param=getattr(batch_producer, 'run_param', None),
                         verbose=verbose,
                         gpu_device=gpu_device,
                         gpu_curves=gpu_curves,
@@ -794,11 +797,14 @@ class CompositeExecutionEngine:
                         'stage1_time': stage1_time,
                         'step_target': step_target,
                         'stage1_success': stage1_result.get('success', False),
+                        # what GMP-ECM ran (3, or 4 on builds that have it)
+                        'param': stage1_result.get('parametrization') or batch_producer.param,
                     })
 
                     # Update projected t-level
                     batch_producer.update_projected(
-                        actual_curves, batch.b1, b2_for_step
+                        actual_curves, batch.b1, b2_for_step,
+                        stage1_result.get('parametrization'),
                     )
                     self.logger.info(
                         f"[GPU Thread] Stage 1 batch complete in {stage1_time:.1f}s, "
@@ -879,6 +885,7 @@ class CompositeExecutionEngine:
                     stage1_time = work_item['stage1_time']
                     step_target = work_item['step_target']
                     stage1_success = work_item['stage1_success']
+                    param = work_item.get('param') or 3
                     preserved_this_batch = False
                     # Bound here because the interrupt check below runs after
                     # the if/else, and the else branch never enters stage 2.
@@ -895,7 +902,7 @@ class CompositeExecutionEngine:
                                 all_factors.append(f)
                                 all_sigmas.append(s)
                             total_curves += curves
-                            curve_history.append(f"{curves}@{b1},0,p=3")
+                            curve_history.append(f"{curves}@{b1},0,p={param}")
                             current_t_level = calculate_tlevel(
                                 curve_history, base_tlevel=start_t_level
                             )
@@ -911,7 +918,7 @@ class CompositeExecutionEngine:
                             step_results = s1_result.to_dict(composite, 'ecm')
                             step_results['b1'] = b1
                             step_results['b2'] = 0
-                            step_results['parametrization'] = 3
+                            step_results['parametrization'] = param
                             if work_id:
                                 step_results['work_id'] = work_id
                             if not self.wrapper.submit_result(
@@ -974,7 +981,7 @@ class CompositeExecutionEngine:
 
                             total_curves += curves_completed
                             curve_history.append(
-                                f"{curves_completed}@{b1},{int(b2)},p=3"
+                                f"{curves_completed}@{b1},{int(b2)},p={param}"
                             )
                             current_t_level = calculate_tlevel(
                                 curve_history, base_tlevel=start_t_level
@@ -998,7 +1005,7 @@ class CompositeExecutionEngine:
                                     )
                                     step_results['b1'] = b1
                                     step_results['b2'] = b2
-                                    step_results['parametrization'] = 3
+                                    step_results['parametrization'] = param
                                     if work_id:
                                         step_results['work_id'] = work_id
                                     if not self.wrapper.submit_result(
@@ -1023,7 +1030,7 @@ class CompositeExecutionEngine:
                                 'method': 'ecm',
                                 'b1': b1,
                                 'b2': b2,
-                                'parametrization': 3,
+                                'parametrization': param,
                             }
                             if work_id:
                                 step_results['work_id'] = work_id
@@ -1215,6 +1222,12 @@ class TLevelBatchProducer:
         self._projected_lock = threading.Lock()
         self._projected_curve_history: List[str] = []
         self.projected_t_level = start_t_level
+        # GPU stage 1 parametrization (3, or 4 on builds that have it) used
+        # for planning: the caller predicts it (resolve_gpu_param), and each
+        # batch's reported param replaces it (update_projected).
+        self.param = 3
+        # -param to pass to stage 1: None leaves it to GMP-ECM
+        self.run_param: Optional[int] = None
 
         # Build step targets
         self._step_targets: List[float] = []
@@ -1280,13 +1293,13 @@ class TLevelBatchProducer:
                 b2 = int(b1 * self.b2_multiplier)
 
             curves = self._calculate_curves(
-                current_projected, step_target, b1, 3, b2=b2
+                current_projected, step_target, b1, self.param, b2=b2
             )
             if self.logger:
                 self.logger.info(
                     f"[GPU Thread] B2-aware: t{current_projected:.2f} -> "
                     f"t{step_target:.1f} = {curves} curves at B1={b1}, "
-                    f"B2={b2}, p=3"
+                    f"B2={b2}, p={self.param}"
                 )
 
             if curves is None or curves <= 0:
@@ -1345,13 +1358,20 @@ class TLevelBatchProducer:
         # No more steps
         return None
 
-    def update_projected(self, actual_curves: int, b1: int, b2: int) -> None:
+    def update_projected(self, actual_curves: int, b1: int, b2: int,
+                         param: Optional[int] = None) -> None:
         """Update projected t-level after stage 1 completes."""
         from .ecm_math import calculate_tlevel
 
         with self._projected_lock:
+            if param and param != self.param:
+                if self.logger:
+                    self.logger.info(
+                        f"[GPU Thread] GPU ran -param {param} (planned {self.param}); "
+                        f"planning with {param} from here")
+                self.param = param
             self._projected_curve_history.append(
-                f"{actual_curves}@{b1},{int(b2)},p=3"
+                f"{actual_curves}@{b1},{int(b2)},p={param or self.param}"
             )
             self.projected_t_level = calculate_tlevel(
                 self._projected_curve_history,

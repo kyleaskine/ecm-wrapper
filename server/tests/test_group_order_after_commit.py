@@ -122,6 +122,23 @@ class TestGroupOrderRunsAfterCommit:
         assert response.status_code == 200
         calc.assert_called_once_with(P, "777", 1)
 
+    def test_param4_factor_is_accepted_without_a_group_order(self, client):
+        """-param 4 (twisted Edwards Z/6) has no curve construction in
+        FindGroupOrder: the factor is stored, its group order left NULL rather
+        than computed for the wrong curve (it used to fall back to param 3)."""
+        create_composite(N)
+        with patch.object(GroupOrderCalculator, "_gp_args") as gp:
+            response = submit(client, sigma="4:12345")
+
+        assert response.status_code == 200
+        assert response.json()["factor_status"] == "new_factor"
+        gp.assert_not_called()  # PARI/GP never started
+        assert stored() == (None, None)
+
+    def test_calculator_skips_param4(self):
+        assert GroupOrderCalculator().calculate_group_order(P, "4:12345") is None
+        assert GroupOrderCalculator().calculate_group_order(P, "12345", 4) is None
+
     def test_rolled_back_submission_schedules_nothing(self, client):
         create_composite(N)
         with patch.object(GroupOrderCalculator, "calculate_group_order",

@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
+import dataclasses
 import subprocess
 import time
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple, Union, Callable
 from lib.base_wrapper import BaseWrapper
 from lib.parsing_utils import (
-    count_completed_curves, count_gpu_stage1_curves, parse_b2_used,
+    count_completed_curves, count_gpu_stage1_curves, parse_b2_used, parse_param_used,
 )
 from lib.residue_manager import ResidueFileManager
 from lib.result_processor import ResultProcessor
 from lib.ecm_config import ECMConfig, TwoStageConfig, MultiprocessConfig, TLevelConfig, FactorResult, ExecutionBatch, ECMPrimitiveResult
 from lib.execution_engine import CompositeExecutionEngine, TLevelBatchProducer
-from lib.ecm_command import build_ecm_command
+from lib.ecm_command import build_ecm_command, gpu_param_args, resolve_gpu_param
 from lib.ecm_math import (
     trial_division, is_probably_prime, split_into_distinct_primes, OPTIMAL_B1_TABLE
 )
@@ -244,6 +245,18 @@ class ECMWrapper(BaseWrapper):
             max_batch_curves=config.max_batch_curves,
             logger=self.logger,
         )
+        # Plan with the parametrization GPU stage 1 is expected to run (4 on
+        # builds that have it); each batch then reports the one GMP-ECM
+        # actually used. 3 is the configs' GPU default, left to GMP-ECM
+        # (gpu_param_args); anything else (--param 4) was asked for and is
+        # passed to stage 1.
+        if config.parametrization == 3:
+            producer.param = resolve_gpu_param(
+                self.typed_config.programs.gmp_ecm.path, config.composite,
+                self.typed_config.programs.gmp_ecm.gpu.param)
+        else:
+            producer.param = config.parametrization
+            producer.run_param = config.parametrization
 
         batch_result = self._engine.run_pipelined(
             batch_producer=producer,
@@ -302,6 +315,16 @@ class ECMWrapper(BaseWrapper):
         if config.use_gpu:
             from lib.ecm_command import gpu_stage2_supported
             ecm_path = self.typed_config.programs.gmp_ecm.path
+            if config.parametrization == 3:
+                # Plan steps (curves, t-level history) with the parametrization
+                # the GPU will run: 4 on builds that have it. Copy the config
+                # rather than mutate the caller's.
+                gpu_param = resolve_gpu_param(
+                    ecm_path, config.composite,
+                    self.typed_config.programs.gmp_ecm.gpu.param)
+                if gpu_param != config.parametrization:
+                    config = dataclasses.replace(config, parametrization=gpu_param)
+                    self.logger.info(f"GPU stage 1 uses -param {gpu_param}")
             if gpu_stage2_supported(ecm_path):
                 self.logger.info("GPU mode: both stages on the GPU, one B1 step at a time")
             else:
@@ -505,6 +528,18 @@ class ECMWrapper(BaseWrapper):
                         if step_b2 is not None:
                             self.logger.info(f"GPU ran B2={step_b2} at B1={b1}")
 
+                    # GPU: the parametrization GMP-ECM reported for this run
+                    # (normally the planned one; 3 if a build fell back)
+                    run_param = ((step_result.parametrization or config.parametrization)
+                                 if config.use_gpu else config.parametrization)
+                    if config.use_gpu and run_param != config.parametrization:
+                        # GMP-ECM chose differently from the prediction (it
+                        # fell back to 3): plan the remaining steps with it
+                        self.logger.info(
+                            f"GPU ran -param {run_param} (planned {config.parametrization}); "
+                            f"planning with {run_param} from here")
+                        config = dataclasses.replace(config, parametrization=run_param)
+
                     def history_entry(n: int) -> str:
                         """curves@b1[,b2],p=param for the t-level binary.
 
@@ -518,8 +553,8 @@ class ECMWrapper(BaseWrapper):
                         if config.use_two_stage:
                             return f"{n}@{b1},{config.get_b2_for_b1(b1)},p=3"
                         if step_b2 is not None:
-                            return f"{n}@{b1},{step_b2},p={config.parametrization}"
-                        return f"{n}@{b1},p={config.parametrization}"
+                            return f"{n}@{b1},{step_b2},p={run_param}"
+                        return f"{n}@{b1},p={run_param}"
 
                     # A run stopped by Ctrl+C ends the t-level run (otherwise
                     # every remaining step would start a process only to have
@@ -538,7 +573,7 @@ class ECMWrapper(BaseWrapper):
                     # Track curve history for t-level calculation (format: "curves@b1,b2,p=parametrization")
                     # Two-stage mode uses GPU (p=3) for stage 1, but the full curve credit is for the combined run
                     # For t-level calculation purposes, two-stage effectively uses p=3 parametrization
-                    effective_param = 3 if config.use_two_stage else config.parametrization
+                    effective_param = 3 if config.use_two_stage else run_param
                     if step_result.curves_run > 0:
                         curve_history.append(history_entry(step_result.curves_run))
 
@@ -759,7 +794,9 @@ class ECMWrapper(BaseWrapper):
             residue_save: Path to save residue file (stage 1 only)
             residue_load: Path to load residue from (stage 2 only)
             sigma: Sigma value
-            param: Parametrization (0-3)
+            param: Parametrization (0-4). For GPU ECM stage 1, 3 or None
+                means "the GPU default": resolve_gpu_param() picks 4 on
+                builds that have it (unless programs.gmp_ecm.gpu.param pins it)
             method: Method ("ecm", "pm1", "pp1")
             use_gpu: Use GPU acceleration
             gpu_device: GPU device number
@@ -781,6 +818,14 @@ class ECMWrapper(BaseWrapper):
             }
         """
         ecm_path = self.typed_config.programs.gmp_ecm.path
+
+        # GPU stage 1: the configs default GPU work to 3, written before
+        # -param 4 existed. Every GPU ECM run passes through here, so this
+        # is where a build with param 4 gets to use it (see gpu_param_args).
+        # A resume reads the param from the residue file instead.
+        if use_gpu and method == 'ecm' and residue_load is None:
+            param = gpu_param_args(ecm_path, param, sigma,
+                                   self.typed_config.programs.gmp_ecm.gpu.param)
 
         # Build command using shared builder
         cmd = build_ecm_command(
@@ -818,9 +863,10 @@ class ECMWrapper(BaseWrapper):
             factors = [f[0] for f in factors_with_sigmas]
             sigmas = [f[1] for f in factors_with_sigmas]
 
-            # Extract parametrization from output
-            parametrization_extracted = None
-            if sigmas and sigmas[0]:
+            # Parametrization that ran: GMP-ECM's "Using ... sigma=P:" line,
+            # else a factor's sigma prefix, else what was asked for
+            parametrization_extracted = parse_param_used(raw_output)
+            if parametrization_extracted is None and sigmas and sigmas[0]:
                 first_sigma = sigmas[0]
                 if ':' in first_sigma:
                     parametrization_extracted = int(first_sigma.split(':')[0])
@@ -1108,10 +1154,13 @@ class ECMWrapper(BaseWrapper):
         sigma = self.residue_manager.correlate_factor_to_sigma(factor, str(residue_path))
 
         if sigma:
-            # Format as "3:sigma" (ECM format with parametrization 3)
-            # If sigma already contains parametrization prefix, use as-is
+            # Prefix with the residue's own -param (3, or 4 from GPU builds
+            # with it); a prefixed sigma is used as-is
             if ':' not in sigma:
-                return f"3:{sigma}"
+                from lib.stage2_executor import residue_params
+                params = residue_params(residue_path)
+                param = params.pop() if len(params) == 1 else 3
+                return f"{param}:{sigma}"
             return sigma
 
         return None

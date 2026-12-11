@@ -547,8 +547,8 @@ def submit_result(
                     parametrization = parsed_param
 
             # Final validation of parametrization
-            if parametrization is not None and parametrization not in [0, 1, 2, 3]:
-                raise ValueError(f"Invalid parametrization {parametrization}. Must be 0, 1, 2, or 3.")
+            if parametrization is not None and parametrization not in [0, 1, 2, 3, 4]:
+                raise ValueError(f"Invalid parametrization {parametrization}. Must be 0-4.")
 
             # Validate residue_checksum BEFORE it feeds the work hash: an
             # unknown checksum is normalized to None here and the normalized
@@ -816,7 +816,7 @@ def submit_result(
                         if ':' in sigma_str:
                             prefix, digits = sigma_str.split(':', 1)
                             parsed_sigma = int(digits)
-                            if prefix.strip() in ('0', '1', '2', '3'):
+                            if prefix.strip() in ('0', '1', '2', '3', '4'):
                                 factor_parametrization = int(prefix)
                         else:
                             parsed_sigma = int(sigma_str)

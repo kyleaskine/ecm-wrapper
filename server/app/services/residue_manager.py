@@ -443,7 +443,8 @@ class ResidueManager:
         min_b1: Optional[int] = None,
         max_b1: Optional[int] = None,
         project: Optional[str] = None,
-        exclude_ids: Optional[set] = None
+        exclude_ids: Optional[set] = None,
+        supports_param4: bool = False
     ) -> Optional[ECMResidue]:
         """
         Find an available residue for stage 2 processing.
@@ -457,6 +458,10 @@ class ResidueManager:
             min_b1: Minimum B1 bound of residue
             max_b1: Maximum B1 bound of residue
             project: Optional project name filter (if not set, all projects)
+            supports_param4: The client's GMP-ECM can resume -param 4
+                residues (twisted Edwards Z/6, gpu-stage1-dynamic builds).
+                Builds without it cannot rebuild those curves, so they are
+                never handed out to clients that do not say so.
             exclude_ids: Residue IDs to skip - the candidates this request
                 already tried and lost (claimed by another consumer, or
                 auto-completed). Without this, the selection is unlocked and
@@ -490,6 +495,8 @@ class ResidueManager:
             query = query.filter(ECMResidue.b1 >= min_b1)
         if max_b1 is not None:
             query = query.filter(ECMResidue.b1 <= max_b1)
+        if not supports_param4:
+            query = query.filter(ECMResidue.parametrization != 4)
 
         # Apply project filter (join through project_composites)
         if project is not None:

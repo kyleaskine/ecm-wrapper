@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Optional, Set, Tuple, List, Callable, TYPE_CHECKING
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from .ecm_command import build_ecm_command, gpu_stage2_supported
+from .ecm_command import build_ecm_command, gpu_stage2_params, gpu_stage2_supported
 from .parsing_utils import (
     ECMPatterns, count_completed_curves, parse_b2_used, parse_ecm_output,
     parse_ecm_output_multiple,
@@ -95,7 +95,8 @@ class GPUStage2Executor:
     Stage 2 for a whole residue file in a single GPU process.
 
     Runs `ecm -gpu -resume FILE B1-B1 B2`: GMP-ECM gathers consecutive
-    residues (same N, same B1, -param 3) into GPU batches itself, so the file
+    residues (same N, same B1, -param 3, or 4 on builds with it) into GPU
+    batches itself, so the file
     is never split. Same execute() contract and raw_output attribute as
     Stage2Executor, so callers can use either.
 
@@ -180,12 +181,15 @@ class GPUStage2Executor:
         self.stop_event.clear()
 
         params = residue_params(self.residue_file)
-        if params != {3}:
-            # GPU stage 2 only batches -param 3 residues (what GPU stage 1
-            # makes); others would run one at a time on a single core.
+        gpu_params = gpu_stage2_params(self.ecm_path)
+        if len(params) != 1 or not params <= gpu_params:
+            # GPU stage 2 only batches what GPU stage 1 makes (-param 3, and 4
+            # on builds with it), all of one param; others would run one at
+            # a time on a single core.
             param_list = ", ".join(str(p) for p in sorted(params)) or "unknown"
+            needs = " or ".join(str(p) for p in sorted(gpu_params))
             return self._run_on_cpu(
-                f"Residues are -param {param_list}, GPU stage 2 needs -param 3",
+                f"Residues are -param {param_list}, GPU stage 2 needs one of -param {needs}",
                 early_termination, progress_interval, start_time)
 
         residue_info = self.wrapper._parse_residue_file(self.residue_file)

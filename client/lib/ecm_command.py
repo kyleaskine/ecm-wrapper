@@ -12,10 +12,99 @@ for multiprocessing workers.
 """
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, FrozenSet, List, Optional, Union
 
 
 _gpu_stage2_cache: Dict[str, bool] = {}
+_gpu_param4_cache: Dict[str, bool] = {}
+
+# -param 4: twisted Edwards curves with torsion Z/6 (GMP-ECM gpu-stage1-dynamic,
+# gchilders/gmp-ecm c1dea92). Smoother group orders than param 3: about 0.81x
+# the curves per t-level. That build makes it the -gpu default where it can
+# run, i.e. for inputs up to this many bits, and uses param 3 above.
+GPU_PARAM4_MAX_BITS = 24572
+
+
+def _usage_text(ecm_path: str) -> Optional[str]:
+    """`ecm -h` output, or None if the probe could not run."""
+    try:
+        proc = subprocess.run([ecm_path, "-h"], capture_output=True, text=True,
+                              timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout + proc.stderr
+
+
+def gpu_param4_supported(ecm_path: str) -> bool:
+    """Whether the GMP-ECM binary has -param 4 (twisted Edwards Z/6).
+
+    Builds with it describe it in their usage text ("torsion Z/6"); the
+    version string is unchanged (7.0.6). Cached like gpu_stage2_supported.
+    """
+    if ecm_path in _gpu_param4_cache:
+        return _gpu_param4_cache[ecm_path]
+    text = _usage_text(ecm_path)
+    if text is None:
+        return False
+    supported = "torsion Z/6" in text
+    _gpu_param4_cache[ecm_path] = supported
+    return supported
+
+
+def gpu_stage2_params(ecm_path: str) -> FrozenSet[int]:
+    """Residue -param values GPU stage 2 batches: 3, and 4 on builds with it.
+
+    Other parametrizations would run one curve at a time on a single core
+    inside the GPU process, so callers send them to CPU workers.
+    """
+    return frozenset({3, 4}) if gpu_param4_supported(ecm_path) else frozenset({3})
+
+
+def resolve_gpu_param(ecm_path: str, composite: Union[str, int],
+                      pinned: Optional[int] = None) -> int:
+    """The -param a GPU ECM stage 1 is expected to run, for planning.
+
+    `pinned` (programs.gmp_ecm.gpu.param) wins. Otherwise 4 where the build
+    has it and the input fits (the build's own -gpu default), else 3.
+
+    A prediction only: unpinned runs leave -param to GMP-ECM
+    (gpu_param_args), which also falls back to 3 where this can't see it (a
+    build without the kernels still documents -param 4; GMPECM_EDW_KERNEL;
+    smaller kernel sets). Results are credited with the param GMP-ECM
+    reports (parse_param_used), and the t-level loop re-plans with it.
+    """
+    if pinned in (3, 4):
+        return int(pinned)  # type: ignore[arg-type]
+    if not gpu_param4_supported(ecm_path):
+        return 3
+    try:
+        bits = int(composite).bit_length()
+    except (TypeError, ValueError):
+        bits = 0  # an expression GMP-ECM evaluates ("2^1277-1"): assume it fits
+    return 4 if bits <= GPU_PARAM4_MAX_BITS else 3
+
+
+def gpu_param_args(ecm_path: str, param: Optional[int], sigma: Optional[Union[str, int]],
+                   pinned: Optional[int] = None) -> Optional[int]:
+    """The -param to pass for a GPU ECM stage 1, or None to omit it.
+
+    `param` 3 or None is the client's GPU default (configs predate -param 4).
+    - A sigma decides: with a "P:" prefix it carries the param (adding a
+      different -param is a GMP-ECM error), so -param is omitted; a bare
+      sigma keeps the param asked for.
+    - A pin (3 or 4) replaces the default.
+    - On builds with -param 4 the default is left to GMP-ECM: an explicit
+      -param 4 turns its fallbacks to 3 into errors.
+    - Older builds get -param 3, as before.
+    Any other explicit param (e.g. --param 4) is passed through.
+    """
+    if sigma is not None and ':' in str(sigma):
+        return None
+    if param not in (None, 3) or sigma is not None:
+        return param if param is not None else 3
+    if pinned in (3, 4):
+        return pinned
+    return None if gpu_param4_supported(ecm_path) else 3
 
 
 def gpu_stage2_supported(ecm_path: str) -> bool:
@@ -33,12 +122,10 @@ def gpu_stage2_supported(ecm_path: str) -> bool:
     """
     if ecm_path in _gpu_stage2_cache:
         return _gpu_stage2_cache[ecm_path]
-    try:
-        proc = subprocess.run([ecm_path, "-h"], capture_output=True, text=True,
-                              timeout=30)
-    except (OSError, subprocess.SubprocessError):
+    text = _usage_text(ecm_path)
+    if text is None:
         return False
-    supported = "-cpustage2" in (proc.stdout + proc.stderr)
+    supported = "-cpustage2" in text
     _gpu_stage2_cache[ecm_path] = supported
     return supported
 

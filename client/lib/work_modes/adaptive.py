@@ -13,6 +13,7 @@ from ..ecm_math import get_optimal_b1_for_tlevel, get_max_tlevel_for_workers
 from ..work_helpers import print_work_header
 from ..arg_parser import resolve_worker_count, resolve_pin_threads
 from ..api_client import ResourceNotFoundError
+from ..ecm_command import gpu_param4_supported
 from ..cleanup_helpers import handle_shutdown
 from .base import WorkMode, WorkLoopContext
 
@@ -119,7 +120,9 @@ class AdaptiveCPUMode(WorkMode):
             client_id=self.ctx.client_id,
             min_b1=self.args.min_b1,
             max_b1=max_b1,
-            project=self.args.project
+            project=self.args.project,
+            supports_param4=gpu_param4_supported(
+                self.wrapper.typed_config.programs.gmp_ecm.path),
         )
 
         if residue_work:

@@ -22,7 +22,7 @@ class ParametersSchema(BaseModel):
     b1: int = Field(..., ge=0, le=MAX_B1, description="Stage 1 bound (0 for methods without one, e.g. NFS)")
     b2: Optional[int] = Field(default=None, ge=0, le=MAX_B2, description="Stage 2 bound (optional; None or -1 = GMP-ECM default, 0 = stage 1 only)")
     curves: Optional[int] = Field(default=None, description="Number of curves requested")
-    parametrization: Optional[int] = Field(default=None, ge=0, le=3, description="ECM parametrization type (0, 1, 2, or 3)")
+    parametrization: Optional[int] = Field(default=None, ge=0, le=4, description="ECM parametrization type (0-4; 4 = twisted Edwards Z/6, GMP-ECM gpu-stage1-dynamic)")
     sigma: Optional[str] = Field(default=None, max_length=MAX_ID_LEN, description="ECM curve parameter (can include parametrization like '3:12345' or just '12345')")
     a: Optional[int] = Field(default=None, description="PP1 base parameter")
 

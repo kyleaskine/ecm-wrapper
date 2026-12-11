@@ -154,6 +154,9 @@ def get_residue_work(
     min_b1: Optional[int] = Query(None, ge=1, description="Minimum B1 bound of residue"),
     max_b1: Optional[int] = Query(None, ge=1, description="Maximum B1 bound of residue"),
     project: Optional[str] = Query(None, description="Project name filter (if not set, all projects)"),
+    supports_param4: bool = Query(
+        False, description="The client's GMP-ECM can resume -param 4 (twisted Edwards Z/6) "
+                           "residues; without it they are not handed out"),
     claim_timeout_hours: Optional[int] = Query(
         None, ge=1, le=MAX_RESIDUE_CLAIM_TIMEOUT_HOURS,
         description=RESIDUE_CLAIM_TIMEOUT_DESCRIPTION
@@ -209,7 +212,8 @@ def get_residue_work(
                 min_b1=min_b1,
                 max_b1=max_b1,
                 project=project,
-                exclude_ids=tried_ids
+                exclude_ids=tried_ids,
+                supports_param4=supports_param4
             )
 
             if not candidate:

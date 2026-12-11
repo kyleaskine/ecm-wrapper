@@ -164,6 +164,21 @@ def is_probably_prime(n: int, trials: int = 10) -> bool:
     return True
 
 
+def _binary_param(parametrization: int) -> int:
+    """The -p to give the t-level binary for a parametrization.
+
+    The binary (0.9.6) has no model for -param 4 (twisted Edwards Z/6, GMP-ECM
+    gpu-stage1-dynamic): it accepts p=4, then divides by zero. Param 4 differs
+    from param 0 only in being smoother (1.268 vs 1.0), so param 0 needs about
+    3.5% more curves: planning with it over-runs slightly and never
+    over-credits. The server credits param 4 exactly.
+    """
+    return 0 if parametrization == 4 else parametrization
+
+
+_P4_IN_CURVE_STRING = re.compile(r'(,\s*(?:param|p)=)4\b')
+
+
 def calculate_tlevel(curve_history: List[str], tlevel_binary: str = TLEVEL_BINARY_DEFAULT,
                      base_tlevel: float = 0.0) -> float:
     """
@@ -190,8 +205,8 @@ def calculate_tlevel(curve_history: List[str], tlevel_binary: str = TLEVEL_BINAR
     if not curve_history:
         return base_tlevel
 
-    # Join curve strings with semicolons
-    curve_input = ";".join(curve_history)
+    # Join curve strings with semicolons (param 4 as 0: see _binary_param)
+    curve_input = ";".join(_P4_IN_CURVE_STRING.sub(r'\g<1>0', c) for c in curve_history)
 
     try:
         # Call t-level binary using unified subprocess utility
@@ -258,9 +273,9 @@ def _query_tlevel_for_curves(curves: int, b1: int, b2: Optional[int], parametriz
     """
     # Build curve string with explicit B2 if provided
     if b2 is not None:
-        curve_str = f"{curves}@{b1},{b2},p={parametrization}"
+        curve_str = f"{curves}@{b1},{b2},p={_binary_param(parametrization)}"
     else:
-        curve_str = f"{curves}@{b1},p={parametrization}"
+        curve_str = f"{curves}@{b1},p={_binary_param(parametrization)}"
 
     try:
         # Query t-level with starting work
@@ -322,7 +337,7 @@ def calculate_curves_to_target_direct(current_tlevel: float, target_tlevel: floa
         # Call t-level binary with suggestion options
         stdout, _ = execute_subprocess_simple(
             [tlevel_binary, '-w', str(current_tlevel), '-t', str(target_tlevel),
-             '-b', str(b1), '-p', str(parametrization)],
+             '-b', str(b1), '-p', str(_binary_param(parametrization))],
             timeout=10
         )
 
@@ -363,7 +378,7 @@ def _calculate_curves_with_b2(current_tlevel: float, target_tlevel: float,
     try:
         stdout, _ = execute_subprocess_simple(
             [tlevel_binary, '-w', str(current_tlevel), '-t', str(target_tlevel),
-             '-b', str(b1), '-p', str(parametrization)],
+             '-b', str(b1), '-p', str(_binary_param(parametrization))],
             timeout=10
         )
         match = re.search(r'(\d+)@', stdout)

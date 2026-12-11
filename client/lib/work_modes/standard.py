@@ -289,8 +289,16 @@ class StandardAutoWorkMode(WorkMode):
         # one asked for
         self._results_dict['b2'] = result.b2_used if result.b2_used is not None else b2
         self._results_dict['curves_requested'] = curves
-        # Every branch above runs `param if param else 3` (so --param 0 runs 3)
-        self._results_dict['parametrization'] = param if param else 3
+        # Every branch above asks for `param if param else 3` (so --param 0
+        # runs 3). A GPU stage 1 may run 4 instead (resolve_gpu_param), so
+        # report what GMP-ECM said it ran when the GPU was used.
+        ran_gpu = self.args.method == 'ecm' and (
+            (self.args.two_stage and use_gpu)
+            or (not self.args.two_stage and not self.args.multiprocess
+                and resolve_gpu_both(self.args, use_gpu)))
+        self._results_dict['parametrization'] = (
+            result.parametrization if ran_gpu and result.parametrization
+            else (param if param else 3))
 
         return result
 

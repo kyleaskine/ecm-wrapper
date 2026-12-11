@@ -7,11 +7,11 @@ from conftest import admin_auth, create_composite
 from app.models.residues import ECMResidue
 
 
-def make_residue(db_session, b1):
+def make_residue(db_session, b1, parametrization=3):
     composite = create_composite('1234567890123456789012345678901234567891')
     residue = ECMResidue(
         composite_id=composite['id'], client_id='producer', b1=b1,
-        parametrization=3, curve_count=2304, storage_path='/unused/residue.txt',
+        parametrization=parametrization, curve_count=2304, storage_path='/unused/residue.txt',
         file_size_bytes=1234, checksum='a' * 64, status='available',
     )
     db_session.add(residue)
@@ -95,3 +95,27 @@ def test_expired_claim_stays_owned_until_admin_cleanup(client, db_session):
     db_session.expire_all()
     assert residue.claimed_by == 'other'
     assert residue.expires_at - residue.claimed_at == timedelta(days=5)
+
+
+@pytest.mark.parametrize('params, handed_out', [
+    ({}, False),                              # older clients: never
+    ({'supports_param4': 'false'}, False),    # builds without -param 4
+    ({'supports_param4': 'true'}, True),
+])
+def test_param4_residues_only_go_to_capable_clients(client, db_session, params, handed_out):
+    """-param 4 (twisted Edwards Z/6) residues can only be resumed by a
+    GMP-ECM that has it: an older build fails every curve, then the next
+    older consumer claims the same residue and fails it too."""
+    residue_id = make_residue(db_session, 3_000_000, parametrization=4)
+    response = client.get('/api/v1/residues/work', headers={'X-Client-ID': 'consumer'},
+                          params=params)
+    assert response.status_code == 200
+    assert (response.json().get('residue_id') == residue_id) is handed_out
+    db_session.expire_all()
+    assert db_session.get(ECMResidue, residue_id).status == ('claimed' if handed_out else 'available')
+
+
+def test_param3_residues_still_go_to_everyone(client, db_session):
+    residue_id = make_residue(db_session, 3_000_000)
+    response = client.get('/api/v1/residues/work', headers={'X-Client-ID': 'consumer'})
+    assert response.json()['residue_id'] == residue_id

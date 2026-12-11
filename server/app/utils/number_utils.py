@@ -283,10 +283,10 @@ def parse_sigma_with_parametrization(
     Returns:
         Tuple of (sigma, parametrization) where:
         - sigma: The sigma value as a string (supports large numbers), or None if input was None
-        - parametrization: The parametrization (0-3), or None if input was None
+        - parametrization: The parametrization (0-4), or None if input was None
 
     Raises:
-        ValueError: If parametrization is not in valid range (0-3)
+        ValueError: If parametrization is not in valid range (0-4)
 
     Examples:
         >>> parse_sigma_with_parametrization("3:123456")
@@ -312,9 +312,9 @@ def parse_sigma_with_parametrization(
         parametrization = default_parametrization
 
     # Validate parametrization
-    if parametrization not in [0, 1, 2, 3]:
+    if parametrization not in [0, 1, 2, 3, 4]:
         raise ValueError(
-            f"Invalid parametrization {parametrization}. Must be 0, 1, 2, or 3."
+            f"Invalid parametrization {parametrization}. Must be 0-4."
         )
 
     return sigma, parametrization

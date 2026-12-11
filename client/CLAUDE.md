@@ -129,7 +129,7 @@ All config classes inherit from `ECMConfigValidation` mixin:
 - `_validate_composite(composite)` - Ensures composite is non-empty
 - `_validate_b1(b1)` - Ensures B1 is positive
 - `_validate_method(method)` - Validates method is 'ecm', 'pm1', or 'pp1'
-- `_validate_parametrization(param)` - Validates param is 0-3
+- `_validate_parametrization(param)` - Validates param is 0-4
 
 ## WorkMode Pattern (lib/work_modes.py)
 
@@ -305,6 +305,58 @@ could not run is retried).
   stops there instead of starting the remaining steps.
 - **Measured** (RTX 5070 Ti, C140, B1=3M, B2=1.5e9): 17,664 residues in 69 s
   on the GPU vs ~8 min estimated on 24 CPU workers.
+
+## GPU -param 4 (twisted Edwards Z/6, 2026-12)
+
+GMP-ECM's `gpu-stage1-dynamic` branch (gchilders/gmp-ecm c1dea92) adds
+`-param 4`: twisted Edwards curves with torsion Z/6 and smoother group orders,
+needing about 0.81x the curves of param 3 per t-level. It is that build's
+`-gpu` default up to 24,572 bits, and param 3 above that.
+- **Running it** (`gpu_param_args()`, `lib/ecm_command.py`, applied in
+  `_execute_ecm_primitive`, which every GPU ECM run passes through, except
+  `-resume`): the configs still default GPU work to 3. On a build with param
+  4 (`gpu_param4_supported()` probes `ecm -h` for "torsion Z/6", cached like
+  the `-cpustage2` probe) that default is passed as **no `-param` at all**,
+  so GMP-ECM chooses. An explicit `-param 4` turns its fallbacks to 3 into
+  errors: builds compiled without the kernels (they still document param 4),
+  `GMPECM_EDW_KERNEL`, and inputs too large for the kernel set. Older builds
+  get `-param 3` as before. `programs.gmp_ecm.gpu.param` (3 or 4) pins it.
+  An explicit `--param 4` is passed through; `--param 3` is
+  indistinguishable from the default, so pin `gpu.param: 3` instead. A
+  sigma with a `P:` prefix carries its own param, so `-param` is omitted
+  (`-param 4 -sigma 3:S` is a GMP-ECM error). A bare sigma keeps the param
+  asked for.
+- **Planning** (`resolve_gpu_param()`): predicts 4 on such builds for
+  inputs up to 24,572 bits (an expression such as `2^1277-1` is assumed to
+  fit), else 3, or the pin. `run_tlevel_v2` (GPU) and the pipelined
+  `TLevelBatchProducer.param` plan with it, and switch to the param GMP-ECM
+  reports if that differs.
+- **Reporting what ran**: `parse_param_used()` (`lib/parsing_utils.py`) reads
+  `sigma=P:` from GMP-ECM's `Using B1=...` line into the primitive's
+  `parametrization`, carried by `FactorResult`/`BatchResult`. T-level history
+  and every GPU submit path (t-level steps, pipelined batches, B1/B2 mode,
+  `--stage1-only` producer, `ecm_wrapper.py`) use it, never a hardcoded 3.
+  Stage 2 consumers already send the residue's own `PARAM` (server-parsed).
+- **Local t-level math**: the client's t-level binary (0.9.6) crashes on
+  `p=4`, so `ecm_math` passes param 4 to it as param 0 (`_binary_param()`,
+  also rewriting `p=4` in history strings). That's about 3.5% more curves
+  than param 4 needs, so it over-plans and never over-credits; the server
+  credits param 4 exactly (see `server/CLAUDE.md`).
+- **Sigmas**: the factor/sigma regexes accept any `P:` prefix
+  (`GPU_FACTOR` captures the whole `P:S`, which used to be hardcoded
+  `-sigma 3:`). Residue-correlated sigmas take the residue's own `PARAM`.
+- **Residue claims**: consumers send `supports_param4`
+  (`gpu_param4_supported()`) to `/residues/work`, and the server withholds
+  `PARAM=4` residues from clients that don't. An older build cannot rebuild
+  those curves, and would otherwise fail each one in turn.
+- **GPU stage 2**: `gpu_stage2_params()` is {3, 4} on param-4 builds, else {3}.
+  `GPUStage2Executor` and `Stage2ConsumerMode` send a file to the GPU only
+  if all its residues share one of those params; anything else goes to CPU
+  workers.
+- **Tests**: `tests/conftest.py` simulates a build without param 4 by default
+  (the fakes carry Mock binary paths); `tests/test_gpu_stage2.py` (`TestParam4Probe`,
+  `TestResolveGpuParam`, `TestPrimitiveGpuParam`, `TestTLevelGpuParam4`,
+  `TestTLevelBinaryParam4`, `TestStage2Param4`, `TestGPUStage2ExecutorParam4`).
 
 ## T-Level Calculation Details
 

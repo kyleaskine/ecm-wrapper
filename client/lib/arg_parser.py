@@ -137,7 +137,7 @@ def _add_gpu_options(parser: argparse.ArgumentParser) -> None:
 def _add_sigma_and_param(parser: argparse.ArgumentParser) -> None:
     """Add sigma/parametrization options."""
     parser.add_argument('--sigma', type=str, help='Sigma value (integer or parametrization:value)')
-    parser.add_argument('--param', type=int, choices=[0, 1, 2, 3], help='ECM parametrization (0-3)')
+    parser.add_argument('--param', type=int, choices=[0, 1, 2, 3, 4], help='ECM parametrization (0-4; 4 = twisted Edwards Z/6, GPU builds that have it)')
 
 
 def _add_execution_options(parser: argparse.ArgumentParser) -> None:

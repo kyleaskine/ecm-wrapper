@@ -149,7 +149,9 @@ def run_stage1_only_mode(wrapper, args, output: UserOutput, params: ResolvedPara
                                for i, f in enumerate(result.factors)]
 
                 # Build results dict for submission
-                results = (results_for_stage1(args.composite, params.b1, result.curves_run, param)
+                # The param GMP-ECM ran (a GPU build with -param 4 uses it)
+                results = (results_for_stage1(args.composite, params.b1, result.curves_run,
+                                              result.parametrization or param)
                     .with_curves(result.curves_run, result.curves_run)
                     .with_factors(all_factors)
                     .with_execution_time(result.execution_time)
@@ -441,13 +443,20 @@ def run_standard_mode(wrapper, args, output: UserOutput, params: ResolvedParams)
     return wrapper.run_ecm_v2(config)
 
 
-def _parametrization_run(args, params: ResolvedParams) -> int:
+def _parametrization_run(args, params: ResolvedParams,
+                         result: Optional[FactorResult] = None) -> int:
     """The -param the dispatched mode ran (mirrors each run_*_mode)."""
     if getattr(args, 'stage2_only', None):
         # Stage 2 continues the residues' own parametrization
         found = residue_params(Path(args.stage2_only))
         if len(found) == 1:
             return found.pop()
+    gpu_stage1 = params.use_gpu or (
+        (getattr(args, 'two_stage', False) or getattr(args, 'stage1_only', False))
+        and not getattr(args, 'multiprocess', False))
+    if gpu_stage1 and result is not None and result.parametrization:
+        # GMP-ECM's own report: a GPU stage 1 runs 4 on builds that have it
+        return result.parametrization
     if args.param:
         return args.param
     if getattr(args, 'multiprocess', False) and not getattr(args, 'stage1_only', False):
@@ -481,7 +490,7 @@ def submit_ecm_result(wrapper, args, output: UserOutput, params: ResolvedParams,
     else:
         results_dict['b2'] = args.b2
     results_dict['curves_requested'] = args.curves
-    results_dict['parametrization'] = _parametrization_run(args, params)
+    results_dict['parametrization'] = _parametrization_run(args, params, result)
 
     # Add project if specified
     if args.project:

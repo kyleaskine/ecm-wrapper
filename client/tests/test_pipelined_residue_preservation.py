@@ -91,6 +91,7 @@ class StubBatchProducer:
     def __init__(self, batch_sizes):
         self._sizes = list(batch_sizes)
         self.projected_t_level = 52.8
+        self.param = 3
 
     def next_batch(self):
         if not self._sizes:
@@ -98,7 +99,7 @@ class StubBatchProducer:
         batch = ExecutionBatch(composite="12345", b1=110000000, curves=self._sizes.pop(0))
         return (batch, 55.0, B2_PLANNED)
 
-    def update_projected(self, actual_curves, b1, b2):
+    def update_projected(self, actual_curves, b1, b2, param=None):
         self.projected_t_level += 0.1
 
 

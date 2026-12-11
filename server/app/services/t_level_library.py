@@ -41,6 +41,7 @@ cold class then costs about 55 ms on a fast machine (maximum about 290 ms), paid
 once per class per process.
 """
 import logging
+import math
 import threading
 import time
 from functools import lru_cache
@@ -57,10 +58,19 @@ PRECISION = 3
 # it; TLevelCalculator handles such priors itself and never passes them.
 MIN_STARTING_T_LEVEL = 5.0
 MAX_STARTING_T_LEVEL = 100.0
-# Parametrizations the calculation supports. The CLI's grammar also accepts 4,
-# but rho has no model for it: it raises ZeroDivisionError and the CLI exits 1.
-# Rejecting 4 here gives the same outcome without the traceback.
-VALID_PARAMS = frozenset({0, 1, 2, 3})
+# -param 4: twisted Edwards curves with torsion Z/6, from the GMP-ECM
+# gpu-stage1-dynamic branch (gchilders/gmp-ecm c1dea92, 2026-12-10), where it
+# is the -gpu default. The package (1.0.0) predates it: its grammar accepts 4,
+# but rho has no smoothness correction for it (ZeroDivisionError) and its
+# probability table has no rows for it. This module supplies the model; see
+# _edwards_z6_probs.
+PARAM_EDWARDS_Z6 = 4
+# GMP-ECM's EXTRA_SMOOTHNESS_EDWARDS_Z6 (ecm.c on that branch): measured from
+# 1.02M group orders, relative to Suyama's curves (param 0, correction 1.0).
+EXTRA_SMOOTHNESS_EDWARDS_Z6 = 1.268
+
+# Parametrizations the calculation supports.
+VALID_PARAMS = frozenset({0, 1, 2, 3, PARAM_EDWARDS_Z6})
 
 _VECTOR_CACHE_SIZE = 2048
 
@@ -83,6 +93,8 @@ def _setup() -> None:
 
     @lru_cache(maxsize=_VECTOR_CACHE_SIZE)
     def success_probs(b1: int, b2: Optional[int], param: int) -> Tuple[float, ...]:
+        if param == PARAM_EDWARDS_Z6:
+            return _edwards_z6_probs(rho, b1, b2)
         # tuple(): on its table-lookup path the package returns a one-shot map
         # object, which a cache would hand out exhausted on the second call.
         return tuple(original(b1, b2, param))
@@ -147,6 +159,29 @@ def import_error() -> Optional[BaseException]:
 def cache_info() -> Any:
     """lru_cache statistics for the probability-vector cache (None if not loaded)."""
     return _success_probs.cache_info() if _success_probs is not None else None
+
+
+def _edwards_z6_probs(rho: Any, b1: int, b2: Optional[int]) -> Tuple[float, ...]:
+    """Per-digit success probabilities of one -param 4 curve.
+
+    rho.ecmprob uses the parametrization only through its smoothness
+    correction, as N = 10^(digits - 0.5) / correction, which is exactly how
+    GMP-ECM applies EXTRA_SMOOTHNESS_EDWARDS_Z6. With param 0 (correction 1)
+    at digits - log10(1.268) it therefore computes param 4 at digits. Every
+    other input (default B2, the stage 2 polynomial, dF) is independent of
+    digits. Same digit range (10-100) and early-zero cutoff as the package's
+    get_ecm_success_probs; always computed (the table has no param 4 rows).
+    """
+    shift = math.log10(EXTRA_SMOOTHNESS_EDWARDS_Z6)
+    probs: List[float] = []
+    last: Optional[float] = None
+    for digits in range(10, 101):
+        if last is not None and last < 1 / 10000000:
+            probs.append(0.0)
+        else:
+            last = float(rho.ecmprob(digits - shift, b1, b2, 0))
+            probs.append(last)
+    return tuple(probs)
 
 
 def _clear_package_caches() -> None:

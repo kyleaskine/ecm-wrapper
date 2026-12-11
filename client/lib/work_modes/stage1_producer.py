@@ -169,7 +169,9 @@ class Stage1ProducerMode(WorkMode):
 
         # Store factor for submit_results
         self._last_factor = factor
-        self._last_param = param if param is not None else 3
+        # What GMP-ECM ran: a GPU build with -param 4 uses it in place of 3
+        self._last_param = (stage1_result.get('parametrization')
+                            or (param if param is not None else 3))
         self._last_curves = actual_curves
         self._last_output = raw_output
         self._last_all_factors = all_factors

@@ -34,7 +34,7 @@ class ECMResidue(Base, TimestampMixin):
 
     # ECM parameters (parsed from residue file)
     b1: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    parametrization: Mapped[int] = mapped_column(nullable=False)  # 0, 1, 2, or 3
+    parametrization: Mapped[int] = mapped_column(nullable=False)  # 0-4 (4: twisted Edwards Z/6)
     curve_count: Mapped[int] = mapped_column(nullable=False)
 
     # File storage info

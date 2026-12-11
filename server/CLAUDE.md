@@ -223,6 +223,26 @@ This was the behaviour before 2026-11.
   depend on the input, and the binary would fail the same way, so they are
   not retried.
 
+### Param 4 (twisted Edwards Z/6, 2026-12)
+`-param 4` comes from the GMP-ECM `gpu-stage1-dynamic` branch
+(gchilders/gmp-ecm c1dea92), where it is the `-gpu` default. `t-level` 1.0.0
+cannot model it: the grammar accepts 4, but rho has no smoothness correction
+for it (ZeroDivisionError), and the probability table has no rows for it.
+`t_level_library` supplies the model in its cached `success_probs` wrapper
+(`_edwards_z6_probs`). rho applies the correction only as
+`N = 10^(d-0.5)/correction`, so param 4 at d digits equals param 0 (correction
+1) at `d - log10(1.268)`, where 1.268 is GMP-ECM's measured
+`EXTRA_SMOOTHNESS_EDWARDS_Z6`. A test checks this against rho with the
+constant swapped in. Param 4 needs about 0.81x the curves of param 3 (7,299
+for t50 at B1=43M, against 9,009). The `binary` backend can't model it and
+credits param-4 classes as param 0, about 3.5% low, with a warning. Group
+orders are skipped for param 4: `FindGroupOrder` has no construction for it,
+and it used to fall back to param 3, which stored a wrong order. Submissions
+accept 0-4 (schema, sigma prefix, per-factor sigma). `GET /residues/work`
+hands out `PARAM=4` residues only when the client sends
+`supports_param4=true`: a GMP-ECM without param 4 can't rebuild those curves,
+and older clients never send the flag.
+
 ### Failures and priors
 - **Failure:** a failed calculation returns `None`. `recalculate_composite_t_level`,
   and the maintenance recalculations then keep the composite's existing

@@ -633,7 +633,8 @@ class APIClient:
         min_b1: Optional[int] = None,
         max_b1: Optional[int] = None,
         claim_timeout_hours: Optional[int] = None,
-        project: Optional[str] = None
+        project: Optional[str] = None,
+        supports_param4: bool = False
     ) -> Optional[Dict[str, Any]]:
         """
         Request stage 2 work (available residue file).
@@ -647,6 +648,8 @@ class APIClient:
             max_b1: Maximum B1 bound of residue
             claim_timeout_hours: Optional hours until expiration. Omit to let
                 the server choose the default from the assigned residue's B1.
+            supports_param4: This client's GMP-ECM can resume -param 4
+                residues. Without it the server does not hand them out.
 
         Returns:
             Dictionary with residue work info (residue_id, composite, b1, download_url, etc.)
@@ -670,6 +673,8 @@ class APIClient:
             params['max_b1'] = max_b1
         if project is not None:
             params['project'] = project
+        if supports_param4:
+            params['supports_param4'] = 'true'
 
         try:
             response = requests.get(

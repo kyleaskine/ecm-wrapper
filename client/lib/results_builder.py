@@ -53,7 +53,7 @@ class ResultsBuilder:
         return self
 
     def with_parametrization(self, param: int) -> 'ResultsBuilder':
-        """Set ECM parametrization (0-3)."""
+        """Set ECM parametrization (0-4)."""
         self._data['parametrization'] = param
         return self
 

@@ -101,6 +101,10 @@ class GPUConfig:
     GPU-only knobs go here.
     """
     curves_per_batch: int = 1000  # Curves to request per GPU batch in stage1-only mode
+    # Pin the GPU stage 1 parametrization (3 or 4). None = automatic: 4
+    # (twisted Edwards Z/6) on builds that have it, else 3. See
+    # ecm_command.resolve_gpu_param().
+    param: Optional[int] = None
 
 
 @dataclass
@@ -231,6 +235,7 @@ class AppConfig:
                     'pp1_b2': self.programs.gmp_ecm.pp1_b2,
                     'gpu': {
                         'curves_per_batch': self.programs.gmp_ecm.gpu.curves_per_batch,
+                        'param': self.programs.gmp_ecm.gpu.param,
                     },
                 },
                 'yafu': {
@@ -407,8 +412,14 @@ class TypedConfigLoader:
 
     def _parse_gpu(self, raw: Dict[str, Any]) -> GPUConfig:
         """Parse nested GPU configuration."""
+        param = raw.get('param')
+        if param is not None:
+            param = int(param)
+            if param not in (3, 4):
+                raise ValueError(f"programs.gmp_ecm.gpu.param must be 3 or 4, got {param}")
         return GPUConfig(
             curves_per_batch=self._safe_int(raw.get('curves_per_batch'), 1000),
+            param=param,
         )
 
     def _parse_yafu(self, raw: Dict[str, Any]) -> YAFUConfig:

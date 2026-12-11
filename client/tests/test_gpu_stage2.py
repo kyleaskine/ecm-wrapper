@@ -900,3 +900,287 @@ class TestOneBatch:
         api.get_ecm_work.return_value = {'composite': '1'}
         request_ecm_work(api, 'c', WorkArgs(gpu=True, one_batch=True), Mock())
         assert api.get_ecm_work.call_args.kwargs['stage1_only'] is True
+
+
+# --- -param 4 (twisted Edwards Z/6; GMP-ECM gpu-stage1-dynamic) --------------
+
+from lib.ecm_command import (  # noqa: E402
+    GPU_PARAM4_MAX_BITS, gpu_param4_supported as real_param4_probe,
+    resolve_gpu_param,
+)
+from lib.parsing_utils import parse_param_used  # noqa: E402
+
+P4_HELP = ("  -param i     which parametrization should be used [ecm]\n"
+           "               (4: twisted Edwards curves with torsion Z/6; the\n"
+           "               default with -gpu, stage 1 in Edwards form)\n")
+
+
+def _param4_build(value=True):
+    return patch("lib.ecm_command.gpu_param4_supported", return_value=value)
+
+
+class TestParam4Probe:
+    def setup_method(self):
+        ecm_command._gpu_param4_cache.clear()
+
+    def teardown_method(self):
+        ecm_command._gpu_param4_cache.clear()
+
+    def test_param4_build_detected(self, tmp_path):
+        assert real_param4_probe(_fake_ecm(tmp_path, "", help_text=P4_HELP)) is True
+
+    def test_older_build_not_detected(self, tmp_path):
+        ecm = _fake_ecm(tmp_path, "", help_text="  -cpustage2   With -gpu, ...")
+        assert real_param4_probe(ecm) is False
+
+    def test_missing_binary_not_cached(self, tmp_path):
+        path = str(tmp_path / "ecm")
+        assert real_param4_probe(path) is False
+        _fake_ecm(tmp_path, "", help_text=P4_HELP)
+        assert real_param4_probe(path) is True
+
+
+class TestResolveGpuParam:
+    SMALL = "1234567891011"
+
+    def test_param4_build_uses_4(self):
+        with _param4_build():
+            assert resolve_gpu_param("ecm", self.SMALL) == 4
+
+    def test_large_input_falls_back_to_3(self):
+        big = (1 << GPU_PARAM4_MAX_BITS) + 1  # one bit too many
+        with _param4_build():
+            assert resolve_gpu_param("ecm", big) == 3
+            assert resolve_gpu_param("ecm", big - 2) == 4
+
+    def test_older_build_uses_3(self):
+        assert resolve_gpu_param("ecm", self.SMALL) == 3
+
+    def test_pin_wins(self):
+        with _param4_build():
+            assert resolve_gpu_param("ecm", self.SMALL, pinned=3) == 3
+        assert resolve_gpu_param("ecm", self.SMALL, pinned=4) == 4
+
+    def test_non_param_pin_ignored(self):
+        with _param4_build():
+            assert resolve_gpu_param("ecm", self.SMALL, pinned=Mock()) == 4  # type: ignore[arg-type]
+
+
+class TestParseParamUsed:
+    def test_reads_using_line(self):
+        out = ("Using B1=260000000, B2=3178559884516, sigma=4:1666293769-1666300680 "
+               "(6912 curves)\n")
+        assert parse_param_used(out) == 4
+
+    def test_cpu_single_sigma(self):
+        assert parse_param_used("Using B1=11000, B2=1873422, polynomial x^1, sigma=1:42\n") == 1
+
+    def test_none_without_using_line(self):
+        assert parse_param_used("Step 1 took 5ms\n") is None
+
+
+class TestPrimitiveGpuParam:
+    @staticmethod
+    def _primitive(lines, param4=True, pinned=None, **kw):
+        fake = Mock()
+        fake.interrupted = False
+        fake.graceful_shutdown_requested = False
+        fake.typed_config.programs.gmp_ecm.path = "/usr/bin/ecm"
+        fake.typed_config.programs.gmp_ecm.gpu.param = pinned
+        fake._stream_subprocess_output.return_value = (Mock(returncode=0), lines)
+        with _param4_build(param4):
+            r = ECMWrapper._execute_ecm_primitive(
+                fake, composite="1234567891011", b1=11000, curves=100, use_gpu=True, **kw)
+        return r, fake._stream_subprocess_output.call_args.kwargs['cmd']
+
+    P4_LINE = "Using B1=11000, B2=1100000, sigma=4:1-3072 (3072 curves)"
+
+    def test_gpu_default_is_left_to_gmp_ecm(self):
+        """An explicit -param 4 turns GMP-ECM's own fallbacks to 3 (no
+        kernels in this build, too large for the kernel set) into errors, so
+        the default is not passed; what ran is read back from the output."""
+        r, cmd = self._primitive([self.P4_LINE], param=3)
+        assert '-param' not in cmd
+        assert r['parametrization'] == 4
+
+    def test_no_param_given_also_left_to_gmp_ecm(self):
+        _, cmd = self._primitive([self.P4_LINE], param=None)
+        assert '-param' not in cmd
+
+    def test_pinned_4_is_passed(self):
+        _, cmd = self._primitive([self.P4_LINE], param=3, pinned=4)
+        assert cmd[cmd.index('-param') + 1] == '4'
+
+    def test_explicit_param4_is_passed(self):
+        _, cmd = self._primitive([self.P4_LINE], param=4, param4=False)
+        assert cmd[cmd.index('-param') + 1] == '4'
+
+    def test_prefixed_sigma_carries_its_param(self):
+        """-param 4 with -sigma 3:S is a GMP-ECM error: reproducing a GPU
+        factor's curve must run exactly that sigma's param."""
+        _, cmd = self._primitive([], param=3, sigma="3:2126921240")
+        assert '-param' not in cmd
+        assert cmd[cmd.index('-sigma') + 1] == "3:2126921240"
+
+    def test_bare_sigma_keeps_param3(self):
+        _, cmd = self._primitive([], param=3, sigma="2126921240")
+        assert cmd[cmd.index('-param') + 1] == '3'
+
+    def test_expression_composite_plans_without_crashing(self):
+        with _param4_build():
+            assert resolve_gpu_param("ecm", "2^1277-1") == 4
+
+    def test_pinned_3_keeps_3(self):
+        r, cmd = self._primitive(["Using B1=11000, B2=1100000, sigma=3:1-3072 (3072 curves)"],
+                                 param=3, pinned=3)
+        assert cmd[cmd.index('-param') + 1] == '3'
+        assert r['parametrization'] == 3
+
+    def test_older_build_keeps_3(self):
+        _, cmd = self._primitive([], param=3, param4=False)
+        assert cmd[cmd.index('-param') + 1] == '3'
+
+    def test_resume_is_not_given_a_param(self):
+        _, cmd = self._primitive([], param=None, residue_load=Path("r.txt"))
+        assert '-param' not in cmd
+
+    def test_reported_param_is_what_ran(self):
+        """A build that fell back to 3 is credited as 3, whatever was asked."""
+        r, _ = self._primitive(["Using B1=11000, B2=1100000, sigma=3:1-3072 (3072 curves)"],
+                               param=3)
+        assert r['parametrization'] == 3
+
+
+class TestTLevelGpuParam4:
+    @staticmethod
+    def _run(reported_param=4):
+        fake = Mock()
+        fake.interrupted = False
+        fake.shutdown_level = 0
+        fake.graceful_shutdown_requested = False
+        fake.typed_config.programs.gmp_ecm.path = "/usr/bin/ecm"
+        fake.typed_config.programs.gmp_ecm.gpu.param = None
+        fake.run_ecm_v2.return_value = FactorResult(
+            curves_run=3072, success=True, exit_code=0, b2_used=1100000,
+            parametrization=reported_param)
+        config = TLevelConfig(composite="1234567891011", target_t_level=20.0,
+                              start_t_level=18.3, use_gpu=True)
+        with _param4_build(), \
+             patch("lib.ecm_command.gpu_stage2_supported", return_value=True), \
+             patch("lib.ecm_math.calculate_curves_to_target_direct", return_value=100) as plan, \
+             patch("lib.ecm_math.calculate_tlevel", return_value=21.0) as tlevel:
+            ECMWrapper.run_tlevel_v2(fake, config)
+        return fake, plan, tlevel, config
+
+    def test_plans_runs_and_reports_param4(self):
+        fake, plan, tlevel, config = self._run()
+        assert plan.call_args.args[3] == 4  # curves planned for param 4
+        assert fake.run_ecm_v2.call_args.args[0].parametrization == 4
+        assert tlevel.call_args.args[0] == ["3072@11000,1100000,p=4"]
+        assert fake.submit_result.call_args.args[0]['parametrization'] == 4
+        assert config.parametrization == 3  # caller's config not mutated
+
+    def test_credits_the_param_gmp_ecm_reported(self):
+        fake, _, tlevel, _ = self._run(reported_param=3)
+        assert tlevel.call_args.args[0] == ["3072@11000,1100000,p=3"]
+        assert fake.submit_result.call_args.args[0]['parametrization'] == 3
+
+
+class TestTLevelBinaryParam4:
+    """The client's t-level binary has no param 4 model: it gets param 0."""
+
+    def test_history_maps_p4_to_p0(self):
+        from lib import ecm_math
+        with patch.object(ecm_math, "execute_subprocess_simple",
+                          return_value=("t40.000", "")) as run:
+            ecm_math.calculate_tlevel(["6912@260000000,3178559884516,p=4", "100@50000,p=1"])
+        assert run.call_args.args[0][-1] == "6912@260000000,3178559884516,p=0;100@50000,p=1"
+
+    def test_curve_planning_maps_p4_to_p0(self):
+        from lib import ecm_math
+        with patch.object(ecm_math, "execute_subprocess_simple",
+                          return_value=("7557@43e6", "")) as run:
+            ecm_math.calculate_curves_to_target_direct(45.0, 50.0, 43000000, 4)
+        cmd = run.call_args.args[0]
+        assert cmd[cmd.index('-p') + 1] == '0'
+
+
+class TestStage2Param4:
+    def test_gpu_stage2_takes_param4_residues_on_param4_builds(self, tmp_path):
+        t = TestStage2ConsumerGpuSelection()
+        with _param4_build():
+            _, _, kwargs = t._run(tmp_path, t._gpu_executor(), parametrization=4)
+        assert kwargs['use_gpu'] is True
+
+    def test_older_build_sends_param4_residues_to_cpu(self, tmp_path):
+        t = TestStage2ConsumerGpuSelection()
+        cpu = Mock(spec=Stage2Executor)
+        cpu.execute.return_value = (None, [], 2048, 1.0, None)
+        cpu.raw_output = ""
+        cpu.failed, cpu.error_message, cpu.b2_used, cpu.factor_sigmas = False, None, None, []
+        _, _, kwargs = t._run(tmp_path, cpu, parametrization=4)
+        assert kwargs['use_gpu'] is False
+
+
+class TestGPUStage2ExecutorParam4:
+    def _residue(self, tmp_path, *params):
+        lines = [RESIDUE_LINE.replace("PARAM=3", f"PARAM={p}") for p in params]
+        (tmp_path / "r.txt").write_text("".join(lines))
+
+    def test_param4_file_runs_on_gpu_on_param4_builds(self, tmp_path):
+        ecm = _fake_ecm(tmp_path, GPU_RESUME_NO_FACTOR)
+        self._residue(tmp_path, 4)
+        with _param4_build():
+            assert GPUStage2Executor(_wrapper(ecm), tmp_path / "r.txt", 3_000_000,
+                                     1_500_000_000).execute()[2] == 2048
+        assert (tmp_path / "argv.txt").exists()  # the GPU process ran
+
+    def test_param4_file_needs_param4_build(self, tmp_path):
+        ecm = _fake_ecm(tmp_path, GPU_RESUME_NO_FACTOR)
+        self._residue(tmp_path, 4)
+        ex = GPUStage2Executor(_wrapper(ecm), tmp_path / "r.txt", 3_000_000, 1_500_000_000)
+        ex.execute()
+        assert ex.failed is True and "-param 4" in (ex.error_message or "")
+        assert not (tmp_path / "argv.txt").exists()
+
+    def test_mixed_3_and_4_goes_to_cpu(self, tmp_path):
+        """GMP-ECM batches one param per GPU batch; mixed files go to the CPU."""
+        ecm = _fake_ecm(tmp_path, GPU_RESUME_NO_FACTOR)
+        self._residue(tmp_path, 3, 4)
+        ex = GPUStage2Executor(_wrapper(ecm), tmp_path / "r.txt", 3_000_000, 1_500_000_000)
+        with _param4_build():
+            ex.execute()
+        assert ex.failed is True  # no fallback workers in this test
+        assert not (tmp_path / "argv.txt").exists()
+
+
+class TestParam4FactorSigmas:
+    def test_gpu_factor_keeps_param4_sigma(self):
+        from lib.parsing_utils import parse_ecm_output_multiple
+        out = ("Using B1=11000, B2=1100000, sigma=4:1000-4071 (3072 curves)\n"
+               "GPU: factor 1234567 found in Step 1 with curve 5 (-sigma 4:1005)\n")
+        assert parse_ecm_output_multiple(out) == [("1234567", "4:1005")]
+
+    def test_gpu_factor_param3_unchanged(self):
+        from lib.parsing_utils import parse_ecm_output_multiple
+        out = ("Using B1=11000, B2=1100000, sigma=3:1000-4071 (3072 curves)\n"
+               "GPU: factor 1234567 found in Step 1 with curve 5 (-sigma 3:1005)\n")
+        assert parse_ecm_output_multiple(out) == [("1234567", "3:1005")]
+
+    def test_cpu_sigma_patterns_accept_param4(self):
+        from lib.parsing_utils import ECMPatterns
+        assert ECMPatterns.SIGMA_COLON_FORMAT.search("sigma=4:42").group(1) == "4:42"
+        assert ECMPatterns.SIGMA_DASH_FORMAT.search("-sigma 4:42").group(1) == "4:42"
+
+
+class TestPipelinedProducerParam:
+    def test_producer_switches_to_reported_param(self):
+        from lib.execution_engine import TLevelBatchProducer
+        p = TLevelBatchProducer(start_t_level=50.0, target_t_level=55.0, composite="12345",
+                                b2_multiplier=100.0, b2_dictionary=None, max_batch_curves=None,
+                                logger=None)
+        p.param = 4  # predicted
+        with patch("lib.ecm_math.calculate_tlevel", return_value=51.0) as tlevel:
+            p.update_projected(3072, 110000000, 11000000000, 3)  # GMP-ECM fell back
+        assert p.param == 3
+        assert tlevel.call_args.args[0] == ["3072@110000000,11000000000,p=3"]

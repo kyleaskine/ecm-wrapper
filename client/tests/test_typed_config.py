@@ -121,7 +121,7 @@ def test_to_dict_includes_gpu_subdict():
     cfg = AppConfig()
     cfg.programs.gmp_ecm.gpu.curves_per_batch = 2304
     d = cfg.to_dict()
-    assert d['programs']['gmp_ecm']['gpu'] == {'curves_per_batch': 2304}
+    assert d['programs']['gmp_ecm']['gpu'] == {'curves_per_batch': 2304, 'param': None}
 
 
 def test_to_dict_includes_queue_dir():
@@ -232,3 +232,15 @@ aliquot_tracker:
     assert cfg2.api.endpoint == "http://example.com/api"
     assert cfg2.programs.gmp_ecm.path == "/opt/ecm"
     assert cfg2.programs.yafu.threads == 16
+
+
+def test_gmp_ecm_gpu_param_pin_parses():
+    cfg = _load_yaml("programs: {gmp_ecm: {gpu: {param: 3}}}")
+    assert cfg.programs.gmp_ecm.gpu.param == 3
+    assert _load_yaml("programs: {gmp_ecm: {}}").programs.gmp_ecm.gpu.param is None
+
+
+def test_gmp_ecm_gpu_param_pin_rejects_other_values():
+    import pytest
+    with pytest.raises(ValueError, match="3 or 4"):
+        _load_yaml("programs: {gmp_ecm: {gpu: {param: 1}}}")

@@ -257,7 +257,7 @@ class TestSubmitResultParametrization:
                 "parameters": {
                     "b1": 50000,
                     "curves": 100,
-                    "parametrization": 5,  # Invalid - must be 0-3
+                    "parametrization": 5,  # Invalid - must be 0-4
                 },
                 "results": {
                     "curves_completed": 100,
@@ -265,8 +265,40 @@ class TestSubmitResultParametrization:
             },
         )
 
-        # Should fail validation (Pydantic validates ge=0, le=3)
+        # Should fail validation (Pydantic validates ge=0, le=4)
         assert response.status_code == 422
+
+    @pytest.mark.parametrize("parameters", [
+        {"parametrization": 4},
+        {"sigma": "4:98765"},  # GMP-ECM gpu-stage1-dynamic -gpu default
+    ])
+    def test_param4_is_accepted_and_credited(self, client, parameters):
+        """-param 4 (twisted Edwards Z/6) is stored and counts toward the
+        t-level, which the t-level package could not model on its own."""
+        composite = create_composite("12345678901234567890", digit_length=20)
+
+        response = client.post(
+            "/api/v1/submit_result",
+            json={
+                "composite": composite["current_composite"],
+                "client_id": "test-client",
+                "method": "ecm",
+                "program": "gmp-ecm",
+                "parameters": {"b1": 50000, "b2": 12500000, "curves": 100, **parameters},
+                "results": {"curves_completed": 100},
+            },
+        )
+
+        assert response.status_code == 200
+        from conftest import get_test_engine
+        from app.models import Composite, ECMAttempt
+        _, SessionLocal = get_test_engine()
+        with SessionLocal() as db:
+            attempt = db.query(ECMAttempt).filter(
+                ECMAttempt.id == response.json()["attempt_id"]).one()
+            assert attempt.parametrization == 4
+            c = db.query(Composite).filter(Composite.id == composite["id"]).one()
+            assert c.current_t_level and c.current_t_level > 20
 
 
 class TestSubmitResultValidation:

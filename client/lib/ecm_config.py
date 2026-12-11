@@ -30,8 +30,8 @@ class ECMConfigValidation:
 
     def _validate_parametrization(self, param: int) -> None:
         """Validate parametrization."""
-        if param not in [0, 1, 2, 3]:
-            raise ValueError(f"Parametrization must be 0-3, got {param}")
+        if param not in [0, 1, 2, 3, 4]:
+            raise ValueError(f"Parametrization must be 0-4, got {param}")
 
 
 class _ECMPrimitiveResultRequired(TypedDict):
@@ -443,6 +443,7 @@ class BatchResult:
     interrupted: bool = False
     submission_failed: bool = False  # A per-batch submission failed and was queued
     b2_used: Optional[int] = None  # B2 that actually ran, if known (see FactorResult)
+    parametrization: Optional[int] = None  # -param stage 1 ran, if known
     # (residue path, planned B2) for stage 1 batches that finished but never
     # ran stage 2 - kept on disk so they can be finished with --stage2-only.
     preserved_residues: List[Tuple[Path, int]] = field(default_factory=list)
@@ -459,5 +460,6 @@ class BatchResult:
         result.interrupted = self.interrupted
         result.submission_failed = self.submission_failed
         result.b2_used = self.b2_used
+        result.parametrization = self.parametrization
         result.preserved_residues = list(self.preserved_residues)
         return result

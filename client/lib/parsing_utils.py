@@ -28,7 +28,8 @@ class ECMPatterns:
 
     # Pattern 2: GPU format with sigma (very specific)
     # Example: "GPU: factor 12345 found in Step 1 with curve 0 (-sigma 3:2126921240)"
-    GPU_FACTOR = re.compile(r'GPU: factor (\d+) found in Step \d+ with curve \d+(?: \(-sigma 3:(\d+)\))?', re.IGNORECASE)
+    # Group 2 is the whole "P:sigma" (3, or 4 on builds with -param 4)
+    GPU_FACTOR = re.compile(r'GPU: factor (\d+) found in Step \d+ with curve \d+(?: \(-sigma (\d+:\d+)\))?', re.IGNORECASE)
 
     # Pattern 3: Standard format (with optional asterisk prefix for stage 2)
     # Example: "Factor found in step 1: 67280421310721"
@@ -36,7 +37,7 @@ class ECMPatterns:
     STANDARD_FACTOR = re.compile(r'\**\s*Factor found in step \d+: (\d+)', re.IGNORECASE)
 
     # Sigma parameter extraction (command-line or output)
-    SIGMA_PARAM = re.compile(r'-sigma ([0-3]:\d+|\d+)')
+    SIGMA_PARAM = re.compile(r'-sigma (\d+:\d+|\d+)')
 
     # Step completion tracking
     STEP_COMPLETED = re.compile(r'Step 1 took')
@@ -58,14 +59,16 @@ class ECMPatterns:
     # fallback): "Using B1=3000000-3000000, B2=2141548510, sigma=..." or
     # "Using B1=3000000, B2=1000000-2141548510, ..."
     USING_B2 = re.compile(r'^Using B1=[\d-]+, B2=(?:\d+-)?(\d+)', re.MULTILINE)
+    # "Using B1=..., B2=..., sigma=4:1666293769-1666300680 (6912 curves)"
+    USING_PARAM = re.compile(r'^Using B1=.*?\bsigma=(\d+):', re.MULTILINE)
 
     # Alternative curve completion patterns
     CURVE_COMPLETED_ALT = re.compile(r'ECM: Step 2 took (\d+)ms')
 
     # Sigma extraction patterns (used in ecm_executor.py line-by-line parsing)
     # Parametrization 0-3: 0 for large numbers (Brent-Suyama), 1 for Montgomery, 2/3 for twisted Edwards
-    SIGMA_COLON_FORMAT = re.compile(r'sigma=([0-3]:\d+)')
-    SIGMA_DASH_FORMAT = re.compile(r'-sigma ([0-3]:\d+|\d+)')
+    SIGMA_COLON_FORMAT = re.compile(r'sigma=(\d+:\d+)')
+    SIGMA_DASH_FORMAT = re.compile(r'-sigma (\d+:\d+|\d+)')
 
     # Resume file parsing patterns
     # N can be decimal or hex (0x prefix, used by P95/mprime parametrization 0)
@@ -80,7 +83,7 @@ class ECMPatterns:
     @staticmethod
     def gpu_factor_search_pattern(factor):
         """Generate compiled pattern for specific factor GPU search."""
-        return re.compile(rf'GPU: factor {re.escape(factor)} found in Step \d+ with curve \d+(?: \(-sigma 3:(\d+)\))?')
+        return re.compile(rf'GPU: factor {re.escape(factor)} found in Step \d+ with curve \d+(?: \(-sigma (\d+:\d+)\))?')
 
 
 class YAFUPatterns:
@@ -117,7 +120,7 @@ class YAFUPatterns:
 
     # Sigma extraction for YAFU/GMP-ECM "Using" lines
     # Captures full sigma with parametrization (e.g., "0:12345" or "3:67890")
-    SIGMA_USING_FORMAT = re.compile(r'Using.*?sigma=([0-3]:\d+)')
+    SIGMA_USING_FORMAT = re.compile(r'Using.*?sigma=(\d+:\d+)')
 
 
 def extract_sigma_for_factor(output: str, factor: str, factor_position: Optional[int] = None) -> Optional[str]:
@@ -135,7 +138,7 @@ def extract_sigma_for_factor(output: str, factor: str, factor_position: Optional
     # Strategy 1: GPU format with specific factor
     gpu_match = ECMPatterns.gpu_factor_search_pattern(factor).search(output)
     if gpu_match and gpu_match.group(1):
-        return f"3:{gpu_match.group(1)}"
+        return gpu_match.group(1)
 
     # Strategy 2: Look backwards from factor position for "Using ... sigma=" line
     if factor_position is not None:
@@ -184,7 +187,7 @@ def _extract_factors_with_patterns(output: str) -> List[Tuple[str, Optional[str]
     for match in ECMPatterns.GPU_FACTOR.finditer(output):
         factor = match.group(1)
         if factor not in gpu_and_standard_map:
-            sigma = f"3:{match.group(2)}" if match.group(2) else None
+            sigma = match.group(2) or None
             gpu_and_standard_map[factor] = (sigma, "GPU_FACTOR")
             logger.debug(f"Found factor via GPU_FACTOR: {factor} with sigma {sigma}")
 
@@ -316,6 +319,18 @@ def parse_b2_used(output: str) -> Optional[int]:
     """
     values = [int(b2) for b2 in ECMPatterns.USING_B2.findall(output)]
     return min(values) if values else None
+
+
+def parse_param_used(output: str) -> Optional[int]:
+    """
+    The -param GMP-ECM reports on its "Using B1=..., sigma=P:..." line, or None.
+
+    The parametrization that actually ran: GPU builds with -param 4 fall back
+    to 3 for large inputs, and a result must be credited with the curves it
+    ran on. The first batch's is returned (one process runs one param).
+    """
+    match = ECMPatterns.USING_PARAM.search(output)
+    return int(match.group(1)) if match else None
 
 
 def parse_ecm_output_multiple(output: str) -> List[Tuple[str, Optional[str]]]:

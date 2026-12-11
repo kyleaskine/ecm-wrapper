@@ -16,6 +16,7 @@ from ..arg_parser import (
     resolve_stage2_progress_interval,
 )
 from ..stage2_executor import GPUStage2Executor, create_stage2_executor
+from ..ecm_command import gpu_param4_supported, gpu_stage2_params
 from ..api_client import ResourceNotFoundError
 from ..cleanup_helpers import handle_shutdown
 from .base import WorkMode, WorkLoopContext
@@ -83,7 +84,10 @@ class Stage2ConsumerMode(WorkMode):
             min_priority=self.args.priority,
             min_b1=self.args.min_b1,
             max_b1=max_b1,
-            project=self.args.project
+            project=self.args.project,
+            # -param 4 residues need a GMP-ECM that has it to rebuild the curves
+            supports_param4=gpu_param4_supported(
+                self.wrapper.typed_config.programs.gmp_ecm.path),
         )
 
         if not residue_work:
@@ -121,7 +125,8 @@ class Stage2ConsumerMode(WorkMode):
         elif self.args.b2_multiplier is not None:
             b2 = int(b1 * self.args.b2_multiplier)
             print(f"Using dynamic B2 = B1 * {self.args.b2_multiplier} = {b2}")
-        elif self._use_gpu and work.get('parametrization', 3) == 3:
+        elif self._use_gpu and work.get('parametrization', 3) in gpu_stage2_params(
+                self.wrapper.typed_config.programs.gmp_ecm.path):
             # GPU stage 2 is cheap next to stage 1, so take GMP-ECM's own
             # default rather than the server's CPU-oriented suggestion. The
             # B2 that actually ran is what gets submitted. A run that ends up
@@ -179,13 +184,15 @@ class Stage2ConsumerMode(WorkMode):
         # Get workers count
         workers = self.args.workers or get_workers_default(self.wrapper.typed_config)
 
-        # Run stage 2. GPU stage 2 only batches -param 3 residues (what GPU
-        # stage 1 produces); others would run one at a time on a single core
-        # inside the GPU process, so they go to the CPU worker pool instead.
+        # Run stage 2. GPU stage 2 only batches what GPU stage 1 produces
+        # (-param 3, and 4 on builds with it); others would run one at a time
+        # on a single core inside the GPU process, so they go to the CPU
+        # worker pool instead.
         param = work.get('parametrization', 3)
-        use_gpu = self._use_gpu and param == 3
+        use_gpu = self._use_gpu and param in gpu_stage2_params(
+            self.wrapper.typed_config.programs.gmp_ecm.path)
         if self._use_gpu and not use_gpu:
-            print(f"Residue is -param {param}, not 3: running stage 2 on CPU workers")
+            print(f"Residue is -param {param}: running stage 2 on CPU workers")
         _, gpu_device, gpu_curves = resolve_gpu_settings(self.args, self.wrapper.typed_config)
         # Falls back to CPU workers if the binary has no GPU stage 2
         executor = create_stage2_executor(

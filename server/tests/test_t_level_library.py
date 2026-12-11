@@ -84,7 +84,6 @@ def test_starting_t_level_outside_cli_range_fails(starting):
 @pytest.mark.parametrize("bad_class", [
     (100, 11000000, -1, 1),     # negative B2: fails the CLI's grammar
     (100, 11000000, None, 5),   # param outside the grammar's 0-4
-    (100, 11000000, None, 4),   # param 4: grammar accepts it, rho divides by zero
     (100, 0, None, 1),          # B1 must be positive
     (-5, 11000000, None, 1),    # negative curves: fails the grammar
 ])
@@ -103,6 +102,52 @@ def test_numeric_inputs_are_normalised_to_int():
     float_classes: Any = [(100.0, 11000000.0, 35133391030.0, 1.0)]
     assert lib.calculate_t_level(float_classes) == \
         lib.calculate_t_level([(100, 11000000, 35133391030, 1)])
+
+
+# --- param 4 (twisted Edwards Z/6, GMP-ECM gpu-stage1-dynamic) -------------
+
+
+@pytest.mark.parametrize("b1,b2", [(43000000, None), (3000000, 1500000000),
+                                   (260000000, 3178559884516)])
+def test_param4_equals_rho_with_its_smoothness_constant(b1, b2):
+    """Independent check of the shifted-digits model: give rho's param 3 the
+    param 4 constant (1.268) and it must produce the same vector."""
+    from t_level import rho
+    lib.calculate_t_level([(1, 11000000, None, 1)])  # load the package
+    expected = []
+    with patch.object(rho, "EXTRA_SMOOTHNESS_32BITS_D", lib.EXTRA_SMOOTHNESS_EDWARDS_Z6):
+        rho.ecmprob.cache_clear()
+        for digits in range(10, 101):
+            p = float(rho.ecmprob(digits, b1, b2, 3))
+            expected.append(p)
+            if p < 1 / 10000000:
+                expected.extend([0.0] * (100 - digits))
+                break
+    rho.ecmprob.cache_clear()
+    assert lib._edwards_z6_probs(rho, b1, b2) == pytest.approx(tuple(expected), rel=1e-12)
+
+
+def test_param4_is_credited_between_param0_and_param3():
+    """Smoother orders: the same curves reach a higher t-level than param 3
+    (about 20% fewer curves per t-level) and slightly higher than param 0."""
+    t = {p: lib.calculate_t_level([(7299, 43000000, None, p)]) for p in (0, 3, 4)}
+    assert t[4] is not None and t[0] is not None and t[3] is not None
+    assert t[3] < t[0] < t[4]
+    assert t[4] == pytest.approx(50.0, abs=0.05)  # GMP-ECM model: 7299 curves for t50
+
+
+def test_param4_mixes_with_other_classes():
+    t = lib.calculate_t_level([(2304, 110000000, 776601600000, 3),
+                               (6912, 260000000, 3178559884516, 4)])
+    assert t is not None and t > lib.calculate_t_level([(2304, 110000000, 776601600000, 3)])
+
+
+def test_binary_backend_credits_param4_as_param0(calculator):
+    calculator.executor = SimpleNamespace(execute_and_get_last_line=None)
+    with patch.object(calculator.executor, "execute_and_get_last_line",
+                      return_value=(True, "t50.000")) as run:
+        assert calculator._calculate_t_level_binary({(43000000, None, 4): 7299}, 0.0) == 50.0
+    assert run.call_args.kwargs["input_data"] == "7299@43e6,p=0"
 
 
 # --- t_level_library: caching, memory, threads ----------------------------
