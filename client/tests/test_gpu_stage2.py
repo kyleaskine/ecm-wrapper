@@ -1053,7 +1053,7 @@ class TestPrimitiveGpuParam:
 
 class TestTLevelGpuParam4:
     @staticmethod
-    def _run(reported_param=4):
+    def _run(reported_param=4, param=3):
         fake = Mock()
         fake.interrupted = False
         fake.shutdown_level = 0
@@ -1064,7 +1064,7 @@ class TestTLevelGpuParam4:
             curves_run=3072, success=True, exit_code=0, b2_used=1100000,
             parametrization=reported_param)
         config = TLevelConfig(composite="1234567891011", target_t_level=20.0,
-                              start_t_level=18.3, use_gpu=True)
+                              start_t_level=18.3, use_gpu=True, parametrization=param)
         with _param4_build(), \
              patch("lib.ecm_command.gpu_stage2_supported", return_value=True), \
              patch("lib.ecm_math.calculate_curves_to_target_direct", return_value=100) as plan, \
@@ -1075,10 +1075,18 @@ class TestTLevelGpuParam4:
     def test_plans_runs_and_reports_param4(self):
         fake, plan, tlevel, config = self._run()
         assert plan.call_args.args[3] == 4  # curves planned for param 4
-        assert fake.run_ecm_v2.call_args.args[0].parametrization == 4
+        # ...but the run gets the default, which the primitive leaves to
+        # GMP-ECM (no -param): an explicit -param 4 would make its fallbacks
+        # to 3 errors
+        assert fake.run_ecm_v2.call_args.args[0].parametrization == 3
         assert tlevel.call_args.args[0] == ["3072@11000,1100000,p=4"]
         assert fake.submit_result.call_args.args[0]['parametrization'] == 4
         assert config.parametrization == 3  # caller's config not mutated
+
+    def test_explicit_param4_is_run_as_asked(self):
+        fake, plan, _, _ = self._run(param=4)
+        assert plan.call_args.args[3] == 4
+        assert fake.run_ecm_v2.call_args.args[0].parametrization == 4
 
     def test_credits_the_param_gmp_ecm_reported(self):
         fake, _, tlevel, _ = self._run(reported_param=3)
@@ -1184,3 +1192,33 @@ class TestPipelinedProducerParam:
             p.update_projected(3072, 110000000, 11000000000, 3)  # GMP-ECM fell back
         assert p.param == 3
         assert tlevel.call_args.args[0] == ["3072@110000000,11000000000,p=3"]
+
+
+class TestEdsBgsStage2Output:
+    """gpu-stage1-dynamic builds run GPU stage 2 by EDS-BGS and word its
+    summary differently; missing it counted a finished 9216-curve batch as 0
+    curves, so the t-level run abandoned it (2026-12-11)."""
+
+    OUT = (
+        "Using B1=43000000, B2=240490660426, sigma=4:1230374815-1230384030 (9216 curves)\n"
+        "Computing 9216 Step 1 took 1650144ms of CPU time / 1650462ms of GPU time\n"
+        "GPU EDS stage 2: D = 510510, phi = 92160, giant steps 79..471083, transform length 2^18, 39 curves per batch\n"
+        "Computing 9216 Step 2 (EDS-BGS) on the GPU took 736174ms\n"
+        "Throughput: 12.519 Step 2 per second (on average 79.88ms per Step 2)\n"
+    )
+
+    def test_eds_bgs_batch_counts(self):
+        from lib.parsing_utils import count_completed_curves as count_stage2_curves
+        assert count_stage2_curves(self.OUT) == 9216
+
+    def test_eds_bgs_with_cpu_reruns_counts(self):
+        from lib.parsing_utils import count_completed_curves as count_stage2_curves
+        out = self.OUT.replace("736174ms\n", "736174ms, some curves rerun on the CPU\n")
+        assert count_stage2_curves(out) == 9216
+
+    def test_older_formats_still_count(self):
+        from lib.parsing_utils import count_completed_curves as count_stage2_curves
+        for line in ("Computing 9216 Step 2 took 1000ms of CPU time / 2000ms of GPU time\n",
+                     "Computing 9216 Step 2 on CPU took 5000ms\n"):
+            out = self.OUT.replace("Computing 9216 Step 2 (EDS-BGS) on the GPU took 736174ms\n", line)
+            assert count_stage2_curves(out) == 9216

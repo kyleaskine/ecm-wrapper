@@ -312,6 +312,11 @@ class ECMWrapper(BaseWrapper):
         from lib.ecm_math import (get_optimal_b1_for_tlevel, calculate_tlevel,
                                   calculate_curves_to_target_direct, TLEVEL_TRANSITION_CACHE)
 
+        # The param handed to each GPU run: as asked, NOT the planning
+        # prediction below. 3 (the default) is left to GMP-ECM on builds with
+        # param 4 (gpu_param_args); passing the prediction would make it an
+        # explicit -param 4 and turn GMP-ECM's fallbacks to 3 into errors.
+        gpu_run_param = config.parametrization
         if config.use_gpu:
             from lib.ecm_command import gpu_stage2_supported
             ecm_path = self.typed_config.programs.gmp_ecm.path
@@ -324,7 +329,7 @@ class ECMWrapper(BaseWrapper):
                     self.typed_config.programs.gmp_ecm.gpu.param)
                 if gpu_param != config.parametrization:
                     config = dataclasses.replace(config, parametrization=gpu_param)
-                    self.logger.info(f"GPU stage 1 uses -param {gpu_param}")
+                    self.logger.info(f"Planning GPU stage 1 as -param {gpu_param}")
             if gpu_stage2_supported(ecm_path):
                 self.logger.info("GPU mode: both stages on the GPU, one B1 step at a time")
             else:
@@ -474,7 +479,7 @@ class ECMWrapper(BaseWrapper):
                             composite=config.composite,
                             b1=b1,
                             curves=1,  # rounded up to one full GPU batch
-                            parametrization=config.parametrization,
+                            parametrization=gpu_run_param,
                             threads=1,
                             verbose=config.verbose,
                             progress_interval=config.progress_interval,

@@ -50,7 +50,9 @@ class ECMPatterns:
     # "Computing 17664 Step 2 took 9728ms of CPU time / 67662ms of GPU time"
     # "Computing 17664 Step 2 on CPU took 912345ms"  (GPU batch, CPU stage 2)
     GPU_STAGE1_BATCH = re.compile(r'^Computing (\d+) Step 1 took', re.MULTILINE)
-    GPU_STAGE2_BATCH = re.compile(r'^Computing (\d+) Step 2 (?:on CPU )?took', re.MULTILINE)
+    # "Computing N Step 2 took", "... Step 2 on CPU took" (-cpustage2) and
+    # "... Step 2 (EDS-BGS) on the GPU took" (gpu-stage1-dynamic builds)
+    GPU_STAGE2_BATCH = re.compile(r'^Computing (\d+) Step 2 [^\n]*?took', re.MULTILINE)
     # Per-curve CPU stage 2 inside a GPU batch: "Curve 12 Step 2 took 664ms"
     GPU_BATCH_CPU_STAGE2_CURVE = re.compile(r'^Curve \d+ Step 2 took \d+ms', re.MULTILINE)
     # CPU stage 2 of a plain CPU curve: "Step 2 took 664ms"
