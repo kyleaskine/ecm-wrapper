@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi import Query as QueryParam
 from fastapi.responses import Response
 from sqlalchemy.orm import Session, Query, defer
-from sqlalchemy import and_, or_, func
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta
@@ -11,19 +11,18 @@ import logging
 import json
 
 from ...database import get_db
-from ...dependencies import get_t_level_calculator
 from ...models.composites import Composite
 from ...models.attempts import ECMAttempt
 from ...models.work_assignments import WorkAssignment
 from ...models.residues import ECMResidue
 from ...models.projects import Project, ProjectComposite
-from ...services.t_level_calculator import TLevelCalculator
 from ...services.work_assignment import pick_and_lock_composite, UNIQUE_ACTIVE_WORK_MARKERS
 from ...utils.query_helpers import required_p1_b1_case
 from ...utils.transactions import transaction_scope, is_unique_violation
 from ...config import get_settings
-from ...constants import ECM_BOUNDS, get_b1_above_tlevel, ACTIVE_WORK_STATUSES, PENDING_RESIDUE_STATUSES
-from ...constants import ECM_WORK_TIMEOUT_DESCRIPTION, default_ecm_claim_timeout_hours, get_stage1_b1
+from ...schemas.submit import MAX_B1
+from ...constants import get_b1_above_tlevel, ACTIVE_WORK_STATUSES, PENDING_RESIDUE_STATUSES
+from ...constants import ECM_WORK_TIMEOUT_DESCRIPTION, MIN_BATCH_B1, default_ecm_claim_timeout_hours, get_next_step_b1
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -84,10 +83,9 @@ def get_ecm_work(
     timeout_days: Optional[int] = QueryParam(default=None, ge=1, description=ECM_WORK_TIMEOUT_DESCRIPTION),
     work_type: str = "standard",
     project: Optional[str] = None,
-    stage1_only: bool = QueryParam(default=False, description="Use GPU stage-1 B1 selection for the default claim duration"),
-    requested_b1: Optional[int] = QueryParam(default=None, ge=1, description="Client B1 override, used to select the default claim duration"),
+    stage1_only: bool = QueryParam(default=False, description="The client runs one GPU batch (--stage1-only, --one-batch): its automatic B1 is at least 250,000"),
+    requested_b1: Optional[int] = QueryParam(default=None, ge=1, le=MAX_B1, description="Client B1 override: recorded, and selects the default claim duration"),
     db: Session = Depends(get_db),
-    t_level_calc: TLevelCalculator = Depends(get_t_level_calculator)
 ):
     """
     Get ECM work assignment with t-level targeting.
@@ -108,8 +106,8 @@ def get_ecm_work(
         timeout_days: Explicit expiration in days, or a B1-based default if omitted
         work_type: Work assignment strategy - "standard" (easiest/lowest target t-level first) or "progressive" (least ECM done first)
         project: Optional project name to filter composites by (if not set, all projects)
-        stage1_only: Match the stage-1 producer's B1 selection using current t-level
-        requested_b1: Client's explicit B1 override for calculating the default duration
+        stage1_only: The client runs one GPU batch, from a B1 of at least MIN_BATCH_B1
+        requested_b1: Client's explicit B1, recorded and used for the default duration
         db: Database session
 
     Returns:
@@ -206,41 +204,24 @@ def get_ecm_work(
         if not composite:
             return _no_work_response("No suitable work available matching criteria")
 
-        # Calculate suggested ECM parameters using t-level targeting
-        # Note: target_t_level is guaranteed non-None by the filter above
-        # current_t_level now includes prior_t_level
-        try:
-            suggestion = t_level_calc.suggest_next_ecm_parameters(
-                composite.target_t_level or 0.0,  # Default to 0 if None (shouldn't happen due to filter)
-                composite.current_t_level,  # Includes prior_t_level
-                composite.digit_length
-            )
-
-            if suggestion['status'] == 'target_reached':
-                # Only need max B1 for escalation — use aggregate instead of loading all attempts
-                max_b1 = db.query(func.max(ECMAttempt.b1)).filter(
-                    ECMAttempt.composite_id == composite.id,
-                    ECMAttempt.method == 'ecm'
-                ).scalar() or 0
-                b1, b2, curves = _get_escalated_parameters(composite.digit_length, max_b1)
-            else:
-                b1, b2, curves = suggestion['b1'], suggestion['b2'], suggestion['curves']
-
-        except Exception as e:
-            logger.warning(f"T-level calculation failed for composite {composite.id}: {e}")
-            # Fallback to basic parameters
-            b1, b2, curves = 50000, 12500000, 100
-
-        # Create work assignment
+        # Record the B1 the client starts at, and time the claim from it: the
+        # claim has to last until its first submission, which renews it
+        # (_extend_assignment_on_progress in submit.py). An explicit --b1 is
+        # what the client runs. Without one, every client mode (t-level climb,
+        # --one-batch, --stage1-only) starts at the B1 for the next t-level
+        # above current; the one-batch modes (stage1_only) use at least
+        # MIN_BATCH_B1. B2 and the curve count are the client's choice (its
+        # config or GMP-ECM's default B2; its t-level plan or one GPU batch),
+        # so neither is recorded. Until 2026-12 a server "suggestion" was
+        # stored here instead: never above B1=86e6, with made-up B2 and curves.
+        b1 = requested_b1 or get_next_step_b1(
+            composite.current_t_level or 0.0,
+            min_b1=MIN_BATCH_B1 if stage1_only else 0,
+        )
         work_id = str(uuid.uuid4())
-        # The GPU producer selects B1 from current t-level, independently of
-        # the suggestion above. Its explicit --b1 takes precedence as well.
-        claim_b1 = requested_b1
-        if claim_b1 is None:
-            claim_b1 = get_stage1_b1(composite.current_t_level or 0.0) if stage1_only else b1
         duration = (
             timedelta(days=timeout_days) if timeout_days is not None
-            else timedelta(hours=default_ecm_claim_timeout_hours(claim_b1))
+            else timedelta(hours=default_ecm_claim_timeout_hours(b1))
         )
         now = datetime.utcnow()
         expires_at = now + duration
@@ -251,8 +232,8 @@ def get_ecm_work(
             client_id=client_id,
             method='ecm',
             b1=b1,
-            b2=b2,
-            curves_requested=curves,
+            b2=None,
+            curves_requested=0,
             assigned_at=now,
             expires_at=expires_at,
             status='assigned'
@@ -306,19 +287,6 @@ def get_ecm_work(
             "message": message
         }
         return _json_response(response_data)
-
-
-def _get_escalated_parameters(digit_length: int, max_b1_attempted: int) -> tuple:
-    """Get escalated ECM parameters when target t-level is reached."""
-    escalated_b1 = max_b1_attempted * 3
-
-    # Find next level beyond what's been tried
-    for max_digits, b1, b2, curves in ECM_BOUNDS:
-        if digit_length <= max_digits and b1 > escalated_b1:
-            return b1, b2, min(curves // 5, 200)
-
-    # Fallback to highest available
-    return ECM_BOUNDS[-1][1], ECM_BOUNDS[-1][2], 100
 
 
 def _pm1pp1_exists_subquery(db: Session, method_name: str, required_b1_expr):

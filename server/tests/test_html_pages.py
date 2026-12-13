@@ -152,3 +152,39 @@ class TestAdminAuthShimIsDistinguishable:
 
         with pytest.raises(AssertionError, match="auth-redirect shim"):
             assert_html_ok(response, "/api/v1/admin/dashboard")
+
+
+class TestActiveAssignmentRenders:
+    """
+    The views that list active work, with a real /ecm-work assignment: it
+    records the B1 the client starts at and no B2 or curve count (None and
+    0), which the tables must show as "Default" / a dash, not fail on.
+    """
+
+    B1_SHOWN = "850,000,000"  # the t65 B1, for a composite at t60
+
+    def assign(self, http):
+        composite = create_composite(
+            COMPOSITE, current_t_level=60.0, target_t_level=65.0)
+        response = http.get("/api/v1/ecm-work", params={"client_id": "gpu-worker"})
+        assert response.status_code == 200 and response.json()["work_id"]
+        return composite
+
+    def test_public_composite_details(self, client):
+        composite = self.assign(client)
+        url = f"/api/v1/dashboard/composites/{composite['id']}/details"
+        response = client.get(url)
+        assert_html_ok(response, url)
+        assert self.B1_SHOWN in response.text
+
+    @pytest.mark.parametrize("path", [
+        "/api/v1/admin/dashboard",
+        "/api/v1/admin/outstanding-work",
+        "/api/v1/admin/composites/{id}/details",
+    ])
+    def test_admin_views(self, admin_client, path):
+        composite = self.assign(admin_client)
+        url = path.format(id=composite["id"])
+        response = admin_client.get(url)
+        assert_html_ok(response, url)
+        assert self.B1_SHOWN in response.text

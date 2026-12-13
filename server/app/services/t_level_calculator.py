@@ -8,7 +8,7 @@ import logging
 import math
 import sqlite3
 from pathlib import Path
-from typing import Optional, Dict, Any, List, NamedTuple, Tuple
+from typing import Optional, Dict, List, NamedTuple, Tuple
 
 from ..utils.process_executor import ExternalProgramExecutor
 from . import t_level_library
@@ -644,106 +644,3 @@ class TLevelCalculator:
         else:
             logger.info(f"Recalculated t-level for composite {composite.id}: t{new_t_level:.2f}")
         return new_t_level
-
-    def suggest_next_ecm_parameters(self, target_t_level: float,
-                                  current_t_level: float,
-                                  digit_length: int) -> Dict[str, Any]:
-        """
-        Suggest next ECM parameters to work toward target t-level.
-
-        Args:
-            target_t_level: Desired t-level to achieve
-            current_t_level: Current t-level already achieved
-            digit_length: Size of the composite in digits
-
-        Returns:
-            Dictionary with suggested B1, B2, and curves
-        """
-        # Defensive null checks
-        if target_t_level is None or current_t_level is None:
-            # Fallback to default parameters if t-levels are not set
-            logger.warning(
-                f"suggest_next_ecm_parameters called with None values: "
-                f"target={target_t_level}, current={current_t_level}"
-            )
-            # Use default t-level 30 for the target if not set
-            target_t_level = target_t_level or 30.0
-            current_t_level = current_t_level or 0.0
-
-        if current_t_level >= target_t_level:
-            return {
-                'status': 'target_reached',
-                'message': f'Target t-level {target_t_level:.1f} already achieved (current: {current_t_level:.1f})'
-            }
-
-        # Calculate remaining t-level needed
-        remaining_t = target_t_level - current_t_level
-
-        # Select B1 based on digit length and remaining work
-        b1 = self._select_optimal_b1(digit_length, remaining_t)
-
-        # Calculate B2 (typically B1 * 100 to B1 * 1000)
-        b2 = int(b1 * 500)  # Middle ground
-
-        # Estimate curves needed
-        curves = self._estimate_curves_needed(b1, remaining_t)
-
-        return {
-            'status': 'suggestion',
-            'b1': b1,
-            'b2': b2,
-            'curves': curves,
-            'estimated_t_level_gain': remaining_t,
-            'target_t_level': target_t_level,
-            'current_t_level': current_t_level,
-            'message': f'Work toward t{target_t_level:.1f} (currently t{current_t_level:.1f})'
-        }
-
-    def _select_optimal_b1(self, digit_length: int, remaining_t: float) -> int:
-        """Select optimal B1 value based on number size and remaining t-level."""
-        # Base B1 selection on digit length
-        if digit_length <= 30:
-            base_b1 = 11000
-        elif digit_length <= 40:
-            base_b1 = 50000
-        elif digit_length <= 50:
-            base_b1 = 250000
-        elif digit_length <= 60:
-            base_b1 = 1000000
-        elif digit_length <= 70:
-            base_b1 = 3000000
-        elif digit_length <= 80:
-            base_b1 = 11000000
-        else:
-            base_b1 = 43000000
-
-        # Adjust based on remaining t-level work
-        if remaining_t > 20:
-            multiplier = 2.0
-        elif remaining_t > 10:
-            multiplier = 1.5
-        elif remaining_t > 5:
-            multiplier = 1.2
-        else:
-            multiplier = 1.0
-
-        return int(base_b1 * multiplier)
-
-    def _estimate_curves_needed(self, b1: int, remaining_t: float) -> int:
-        """Estimate number of curves needed for remaining t-level."""
-        # Very rough estimate: more t-level needs more curves
-        # This is a placeholder - real calculation would use probability tables
-        base_curves = max(10, int(remaining_t * 20))
-
-        # Adjust for B1 level
-        if b1 >= 10000000:
-            curve_factor = 0.5  # Fewer curves needed for higher B1
-        elif b1 >= 1000000:
-            curve_factor = 0.7
-        elif b1 >= 100000:
-            curve_factor = 1.0
-        else:
-            curve_factor = 1.5
-
-        curves = int(base_curves * curve_factor)
-        return max(10, min(curves, 1000))  # Reasonable bounds

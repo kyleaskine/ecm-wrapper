@@ -141,7 +141,7 @@
                     <td>{{ esc(work.method) }}</td>
                     <td>{{ "{:,}".format(work.b1) }}</td>
                     <td>{% if work.b2 is none %}Default{% elif work.b2 == 0 %}Stage 1 only{% else %}{{ "{:,}".format(work.b2) }}{% endif %}</td>
-                    <td>{{ work.curves_requested }}</td>
+                    <td>{{ work.curves_requested if work.curves_requested else '—' }}</td>
                     <td>{{ esc(work.status) }}</td>
                     <td>{{ esc(work.expires_at) }}</td>
                 </tr>

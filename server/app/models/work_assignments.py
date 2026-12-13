@@ -3,6 +3,7 @@ from typing import Optional, TYPE_CHECKING
 from sqlalchemy import String, ForeignKey, DateTime, Text, Index, BigInteger, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .base import Base, TimestampMixin
+from ..constants import default_ecm_claim_timeout_hours
 
 if TYPE_CHECKING:
     from .composites import Composite
@@ -48,6 +49,10 @@ class WorkAssignment(Base, TimestampMixin):
     def estimated_time_minutes(self) -> int:
         """Estimate completion time based on method and parameters."""
         if self.method == 'ecm':
+            if self.curves_requested <= 0:
+                # /ecm-work records no curve count (the client chooses it):
+                # the claim tier for its B1 is the server's only estimate
+                return default_ecm_claim_timeout_hours(self.b1) * 60
             # ECM time estimation: roughly 1 minute per curve at B1=50K
             # Scale by B1 value (higher B1 = longer time)
             base_time = self.curves_requested * (self.b1 / 50000)
@@ -59,10 +64,15 @@ class WorkAssignment(Base, TimestampMixin):
             return 30  # Default for unknown methods
 
     def extend_deadline(self, minutes: Optional[int] = None):
-        """Extend the work assignment deadline."""
+        """
+        Restart the deadline at now + minutes (default: the estimate). Never
+        shortens it: an estimate below the time left would cut a live claim.
+        """
         if minutes is None:
             minutes = self.estimated_time_minutes
-        self.expires_at = datetime.utcnow() + timedelta(minutes=minutes)
+        new_expiry = datetime.utcnow() + timedelta(minutes=minutes)
+        if self.expires_at is None or new_expiry > self.expires_at:
+            self.expires_at = new_expiry
 
     # Indexes for common queries
     __table_args__ = (

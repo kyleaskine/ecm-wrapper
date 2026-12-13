@@ -52,36 +52,10 @@ def default_ecm_claim_timeout_hours(b1: int) -> int:
     return ECM_CLAIM_TIMEOUT_TIERS[0][1]
 
 
-# ECM parameter table based on Paul Zimmerman's GMP-ECM 7 recommendations
-# Source: https://www.rieselprime.de/ziki/Elliptic_curve_method
-# Format: (max_digits, b1, b2, typical_curves)
-# - max_digits: Maximum factor size (in digits) this B1 level is suitable for
-# - b1: Stage 1 bound (from Zimmerman table)
-# - b2: Stage 2 bound (approximated as 100*B1, GMP-ECM calculates optimal internally)
-# - typical_curves: Expected curves for GMP-ECM 7 default parameters
-#
-# Note: These values are currently used for internal bookkeeping only.
-# The client calculates actual parameters via the t-level binary.
-ECM_BOUNDS: List[Tuple[int, int, int, int]] = [
-    (20, 11000, 1100000, 107),
-    (25, 50000, 5000000, 261),
-    (30, 250000, 25000000, 513),
-    (35, 1000000, 100000000, 1071),
-    (40, 3000000, 300000000, 2753),
-    (45, 11000000, 1100000000, 5208),
-    (50, 43000000, 4300000000, 8704),
-    (55, 110000000, 11000000000, 20479),
-    (60, 260000000, 26000000000, 47888),
-    (65, 850000000, 85000000000, 78923),
-    (70, 2900000000, 290000000000, 115153),
-    (75, 7600000000, 760000000000, 211681),
-    (80, 25000000000, 2500000000000, 296479),
-]
-
-
 # Optimal B1 values for each t-level (Zimmermann's table)
 # Format: (t_level, optimal_b1)
-# Used by /p1-work endpoint to calculate PM1/PP1 B1 values
+# Used by /p1-work for PM1/PP1 B1 values, and by /ecm-work for the B1 a
+# client starts at (get_next_step_b1)
 OPTIMAL_B1_TABLE: List[Tuple[int, int]] = [
     (20, 11000),
     (25, 50000),
@@ -99,13 +73,24 @@ OPTIMAL_B1_TABLE: List[Tuple[int, int]] = [
 ]
 
 
-def get_stage1_b1(current_t_level: float) -> int:
-    """Match Stage1ProducerMode's automatic B1 selection for claim timing."""
+# Lowest B1 the client's one-batch modes (--stage1-only, --one-batch) pick on
+# their own: MIN_BATCH_B1 in client/lib/ecm_math.py.
+MIN_BATCH_B1 = 250_000
+
+
+def get_next_step_b1(current_t_level: float, min_b1: int = 0) -> int:
+    """
+    B1 a client without --b1 starts at: the B1 for the next whole t-level
+    above current (t60.4 -> t61 -> the t65 row, 850e6), at least min_b1.
+    Matches the first step of the client's t-level climb (run_tlevel_v2: the
+    next multiple of 5) and, with min_b1=MIN_BATCH_B1, its one-batch modes
+    (b1_for_current_tlevel()).
+    """
     target_for_b1 = max(20, int(current_t_level) + 1)
     for t_level, b1 in OPTIMAL_B1_TABLE:
         if target_for_b1 <= t_level:
-            return max(250_000, b1)
-    return OPTIMAL_B1_TABLE[-1][1]
+            return max(min_b1, b1)
+    return max(min_b1, OPTIMAL_B1_TABLE[-1][1])
 
 
 def get_b1_above_tlevel(target_t_level: float) -> int:

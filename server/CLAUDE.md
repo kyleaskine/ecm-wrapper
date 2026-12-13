@@ -142,10 +142,22 @@ Discovered factors with discovery methods:
 
 `/ecm-work` and residue claims share `ECM_CLAIM_TIMEOUT_TIERS` in
 `app/constants.py`: one day below B1=850e6, two days from 850e6, five days from
-2.9e9. `/ecm-work` accepts `stage1_only` and `requested_b1` as timing hints:
-an explicit B1 takes precedence; automatic stage-1 selection matches the client's
-current-t-level lookup, rather than the server's general ECM suggestion. Other
-ECM requests use the suggested B1 when no override is supplied. `timeout_days`
+2.9e9. `/ecm-work` records the B1 the client starts at and times the claim
+from it: `requested_b1` (the client's `--b1`) when given, else
+`get_next_step_b1()`, the B1 for the next whole t-level above current. That
+is the first step of a t-level climb, and with `stage1_only` (sent by
+`--stage1-only` and `--one-batch`) it is at least `MIN_BATCH_B1` (250,000),
+as the client's one-batch modes pick. B2 and curves are the client's
+choice, so the assignment stores `b2=None` and `curves_requested=0` (shown
+as "Default" and a dash). Until 2026-12 a server "suggestion"
+(`suggest_next_ecm_parameters`, since removed) was stored and timed instead:
+it never exceeded B1=86e6, so `--standard [--gpu]` claims got one day even at
+850e6 and 2.9e9, and the dashboards showed its made-up B1, B2 and curves.
+The assignment's `curves_completed` is only written by
+`PUT /work/{id}/progress`, which no client calls; a report there restarts
+the claim at now + the B1's tier (`estimated_time_minutes` with no curve
+count), never shortening it. `requested_b1` is capped at `MAX_B1` (10^15,
+as submissions are), since it is stored in a BIGINT. `timeout_days`
 is optional and remains an exact override when present (including older clients'
 one-day value). Renewal: an accepted ECM `/submit_result` carrying an active
 assignment's `work_id` (same client) restarts its claim at now + the tier for

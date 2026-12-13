@@ -268,7 +268,7 @@
                             <div class="progress">
                                 <div class="progress-bar" style="width: {{ progress_pct }}%;"></div>
                             </div>
-                            {{ work.curves_completed }}/{{ work.curves_requested }}
+                            {% if work.curves_requested %}{{ work.curves_completed }}/{{ work.curves_requested }}{% else %}—{% endif %}
                         </td>
                         <td><span class="{{ status_class }}">{{ esc(work.status) }}</span></td>
                         <td>{{ esc(time_str) }}</td>
