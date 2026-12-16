@@ -53,6 +53,11 @@ class ECMPatterns:
     # "Computing N Step 2 took", "... Step 2 on CPU took" (-cpustage2) and
     # "... Step 2 (EDS-BGS) on the GPU took" (gpu-stage1-dynamic builds)
     GPU_STAGE2_BATCH = re.compile(r'^Computing (\d+) Step 2 [^\n]*?took', re.MULTILINE)
+    # EDS-BGS batch whose dead curves are still to be rerun on the CPU; the
+    # batch completes with the "Computing k Step 2 on CPU took" that follows
+    EDS_RERUNS_PENDING = re.compile(r'some curves rerun on the CPU')
+    # A GPU batch's "Using B1=..., sigma=3:1000-1511 (512 curves)" line
+    GPU_BATCH_USING = re.compile(r'\(\d+ curves\)\s*$')
     # Per-curve CPU stage 2 inside a GPU batch: "Curve 12 Step 2 took 664ms"
     GPU_BATCH_CPU_STAGE2_CURVE = re.compile(r'^Curve \d+ Step 2 took \d+ms', re.MULTILINE)
     # CPU stage 2 of a plain CPU curve: "Step 2 took 664ms"
@@ -278,29 +283,56 @@ def count_completed_curves(output: str) -> int:
     either stage layout), from completion lines only - never from a requested
     count.
 
-    A GPU batch of N curves counts N when its stage 2 summary line appears
-    ("Computing N Step 2 [on CPU ]took"). A batch that ends without one counts
-    its finished "Curve i Step 2 took" lines (a CPU stage 2 stopped part way),
-    so 0 when it was killed in stage 1, failed, or found a factor in stage 1:
-    GMP-ECM then skips stage 2 for the whole batch, so none of its curves
-    reached B2. Plain CPU curves count 1 per "Step 2 took" line.
+    A GPU batch of N curves (a "Using B1=... (N curves)" line, or "Computing
+    N Step 1 took") counts N once its stage 2 is complete:
+    - "Computing N Step 2 took ..." (GPU), "... Step 2 on CPU took ..."
+      (-cpustage2, or EDS-BGS that cannot run on the GPU), or "... Step 2
+      (EDS-BGS) on the GPU took ..." credit the batch. The first summary
+      counts; any later one in the same batch covers a subset of its curves
+      (EDS-BGS's CPU reruns, or curves the conversion left to the CPU).
+    - "... (EDS-BGS) on the GPU took ..., some curves rerun on the CPU" is not
+      complete yet: dead curves are rerun one by one, and the batch is
+      credited by the "on CPU" summary that follows.
+    A batch that ends without a qualifying summary counts its finished
+    per-curve stage 2 lines ("Curve i Step 2 took", or a bare "Step 2 took"
+    from EDS-BGS on the CPU): 0 when it was killed in stage 1, failed, or
+    found a factor in stage 1, since GMP-ECM then skips stage 2 for the whole
+    batch. A stop during EDS-BGS reruns therefore credits only the reruns
+    that finished: the number of dead curves is not printed, so the GPU
+    curves of that batch cannot be separated out.
+    Plain CPU curves count 1 per "Step 2 took" line.
     """
     total = 0
-    partial = 0           # "Curve i Step 2 took" lines in this batch
-    s2_done = False       # this batch's stage 2 summary seen
+    partial = 0           # per-curve stage 2 lines in this GPU batch
+    s2_done = False       # this batch has been credited
+    gpu_batch = False     # this "Using B1=" started a GPU batch
+    eds_pending = 0       # N from an EDS-BGS line whose reruns are still running
 
     for line in output.splitlines():
         if line.startswith('Using B1='):
             if not s2_done:
                 total += partial
-            partial, s2_done = 0, False
+            # GPU batches (stage 1, or a -resume of GPU residues) end the
+            # line with "(N curves)"; a CPU curve's line does not
+            partial, s2_done, eds_pending = 0, False, 0
+            gpu_batch = bool(ECMPatterns.GPU_BATCH_USING.search(line))
+        elif ECMPatterns.GPU_STAGE1_BATCH.match(line):
+            gpu_batch = True
         elif (m := ECMPatterns.GPU_STAGE2_BATCH.match(line)):
-            total += int(m.group(1))
-            s2_done = True
+            if s2_done:
+                continue
+            if ECMPatterns.EDS_RERUNS_PENDING.search(line):
+                eds_pending = int(m.group(1))
+                continue
+            total += eds_pending or int(m.group(1))
+            s2_done, eds_pending = True, 0
         elif ECMPatterns.GPU_BATCH_CPU_STAGE2_CURVE.match(line):
             partial += 1
         elif ECMPatterns.CPU_STAGE2_CURVE.match(line):
-            total += 1
+            if gpu_batch:
+                partial += 1
+            else:
+                total += 1
     return total + (0 if s2_done else partial)
 
 

@@ -282,6 +282,24 @@ class TestGPUStage2Execute:
         assert not (tmp_path / "argv.txt").exists()
         assert wrapper.stop_event.is_set()  # not swallowed
 
+    def test_stop_waits_for_eds_reruns(self, tmp_path):
+        """A stop that arrives on an EDS-BGS line with reruns pending lets the
+        dead curves finish on the CPU: killed there, the batch would count
+        only the finished reruns."""
+        out = (GPU_RESUME_NO_FACTOR.split("Computing")[0]
+               + "Computing 2048 Step 2 (EDS-BGS) on the GPU took 900ms, some curves rerun on the CPU\n"
+               "Step 2 took 10ms\nStep 2 took 10ms\n"
+               "Computing 2 Step 2 on CPU took 20ms\n")
+        wrapper = _wrapper(_fake_ecm(tmp_path, out))
+
+        def info(msg, *a, **k):
+            if "curves done" in str(msg):
+                wrapper.stop_event.set()  # stop requested as the EDS line arrives
+        wrapper.logger.info.side_effect = info
+        ex = GPUStage2Executor(wrapper, tmp_path / "r.txt", 3_000_000, 1_500_000_000)
+        assert ex.execute()[2] == 2048
+        assert ex.raw_output.endswith("Computing 2 Step 2 on CPU took 20ms\n")
+
     def test_non_param3_residues_run_on_cpu_workers(self, tmp_path):
         ecm = _fake_ecm(tmp_path, GPU_RESUME_NO_FACTOR)
         (tmp_path / "r.txt").write_text(RESIDUE_LINE.replace("PARAM=3", "PARAM=1"))
@@ -1211,10 +1229,46 @@ class TestEdsBgsStage2Output:
         from lib.parsing_utils import count_completed_curves as count_stage2_curves
         assert count_stage2_curves(self.OUT) == 9216
 
-    def test_eds_bgs_with_cpu_reruns_counts(self):
+    RERUNS = OUT.replace(
+        "Computing 9216 Step 2 (EDS-BGS) on the GPU took 736174ms\n",
+        "Computing 9216 Step 2 (EDS-BGS) on the GPU took 736174ms, some curves rerun on the CPU\n"
+        "Throughput: 12.519 Step 2 per second (on average 79.88ms per Step 2)\n"
+        "Step 2 took 1000ms\n"
+        "Step 2 took 1000ms\n"
+        "Step 2 took 1000ms\n"
+        "Computing 3 Step 2 on CPU took 3000ms\n")
+
+    def test_eds_bgs_with_cpu_reruns_counts_once(self):
+        """The 3 dead curves are part of the 9216: their rerun lines and the
+        "on CPU" summary must not be added again."""
         from lib.parsing_utils import count_completed_curves as count_stage2_curves
-        out = self.OUT.replace("736174ms\n", "736174ms, some curves rerun on the CPU\n")
-        assert count_stage2_curves(out) == 9216
+        assert count_stage2_curves(self.RERUNS) == 9216
+
+    def test_stop_during_reruns_credits_only_finished_curves(self):
+        """Stopped before the CPU summary: the dead curves never reached B2,
+        and how many there were is not printed, so only finished reruns count."""
+        from lib.parsing_utils import count_completed_curves as count_stage2_curves
+        cut = self.RERUNS[:self.RERUNS.index("Step 2 took 1000ms\nStep 2 took 1000ms\nComputing 3")]
+        assert count_stage2_curves(cut + "Step 2 took 1000ms\n") == 2  # 2 of 3 reruns
+
+    def test_eds_cpu_fallback_counts_once(self):
+        """EDS-BGS that cannot run on the GPU does every curve on the CPU,
+        one bare "Step 2 took" each, then one "on CPU" summary."""
+        from lib.parsing_utils import count_completed_curves as count_stage2_curves
+        out = ("Using B1=43000000, B2=240490660426, sigma=4:1-4 (4 curves)\n"
+               "Computing 4 Step 1 took 10ms of CPU time / 20ms of GPU time\n"
+               "GPU: EDS-BGS stage 2 cannot run on the GPU here, using the CPU\n"
+               + "Step 2 took 1000ms\n" * 4 +
+               "Computing 4 Step 2 on CPU took 4000ms\n")
+        assert count_stage2_curves(out) == 4
+        # stopped after 2 of them
+        assert count_stage2_curves(out.split("Step 2 took")[0] + "Step 2 took 1ms\n" * 2) == 2
+
+    def test_plain_cpu_curves_still_count_each(self):
+        from lib.parsing_utils import count_completed_curves as count_stage2_curves
+        out = ("Using B1=11000, B2=1873422, polynomial x^1, sigma=1:5\nStep 1 took 10ms\nStep 2 took 10ms\n"
+               "Using B1=11000, B2=1873422, polynomial x^1, sigma=1:6\nStep 1 took 10ms\nStep 2 took 10ms\n")
+        assert count_stage2_curves(out) == 2
 
     def test_older_formats_still_count(self):
         from lib.parsing_utils import count_completed_curves as count_stage2_curves

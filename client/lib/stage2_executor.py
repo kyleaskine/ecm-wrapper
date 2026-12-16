@@ -206,6 +206,8 @@ class GPUStage2Executor:
 
         lines: List[str] = []
         done = 0
+        counted_eds = False
+        eds_rerunning = False
         process = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             start_new_session=True,  # Ctrl+C is handled by the wrapper, not ECM
@@ -215,12 +217,28 @@ class GPUStage2Executor:
             for line in process.stdout:
                 lines.append(line)
                 if (m := ECMPatterns.GPU_STAGE2_BATCH.match(line)):
-                    done += int(m.group(1))  # progress only; final count below
+                    # progress only (the final count is parsed below): an
+                    # "on CPU" summary after an EDS-BGS line repeats curves
+                    if not (counted_eds and 'on CPU' in line):
+                        done += int(m.group(1))
+                    counted_eds = '(EDS-BGS)' in line
                     self.logger.info(f"GPU stage 2: {done}/{total or '?'} curves done "
                                      f"({line.strip()})")
                 elif "GPU: Error" in line or line.startswith("GPU: stage 2 on the CPU") \
                         or line.startswith("GPU: baby-step giant-step"):
                     self.logger.warning(f"GPU stage 2: {line.strip()}")
+                # Stop between curves, but not while EDS-BGS reruns dead
+                # curves on the CPU: their batch only counts once the "on CPU"
+                # summary arrives (count_completed_curves), and a few curves
+                # are quick.
+                if ECMPatterns.EDS_RERUNS_PENDING.search(line):
+                    eds_rerunning = True
+                    continue
+                if eds_rerunning:
+                    if ECMPatterns.GPU_STAGE2_BATCH.match(line):
+                        eds_rerunning = False  # batch complete; may stop now
+                    else:
+                        continue
                 if self.stop_event.is_set() and (
                         ECMPatterns.GPU_STAGE2_BATCH.match(line)
                         or ECMPatterns.GPU_BATCH_CPU_STAGE2_CURVE.match(line)
