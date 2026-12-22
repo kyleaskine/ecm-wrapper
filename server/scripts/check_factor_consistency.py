@@ -24,9 +24,7 @@ from app.config import get_settings
 
 
 def main():
-    settings = get_settings()
-    database_url = os.environ.get("DATABASE_URL", settings.database_url)
-    engine = create_engine(database_url)
+    engine = create_engine(get_settings().database_url)
 
     with engine.connect() as conn:
         rows = conn.execute(text("""

@@ -1,10 +1,12 @@
 import os
+import warnings
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Optional, cast
 
-from pydantic import Field, validator
-from pydantic_settings import BaseSettings
+from pydantic import AliasChoices, Field, ValidationInfo, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 
 def read_secret_file(file_path: str) -> Optional[str]:
     """Read secret from file if it exists."""
@@ -15,6 +17,7 @@ def read_secret_file(file_path: str) -> Optional[str]:
     except Exception:
         pass
     return None
+
 
 def get_database_url() -> str:
     """Construct database URL from environment or secret files."""
@@ -41,18 +44,55 @@ def get_database_url() -> str:
 
     return f"postgresql://{user}:{password}@{host}:{port}/{db}"
 
+
+# Published in this repository, so never valid in production: the defaults
+# below, and the sample values in .env.example (matched by prefix).
+PLACEHOLDER_KEYS = frozenset({
+    "dev-secret-key-change-in-production",
+    "dev-admin-key-change-in-production",
+})
+SAMPLE_KEY_PREFIX = "change-this-"
+
+
+def check_placeholder_key(name: str, value: str, environment: Optional[str]) -> None:
+    """Refuse a published placeholder key in production; warn elsewhere."""
+    if value not in PLACEHOLDER_KEYS and not value.lower().startswith(SAMPLE_KEY_PREFIX):
+        return
+    if environment == "production":
+        raise ValueError(
+            f"{name} is a default placeholder but ENV=production — "
+            f"refusing to start. Set {name} (or {name}_FILE) to a real value."
+        )
+    warnings.warn(f"{name} is a default placeholder - change for production!", UserWarning)
+
+
 class Settings(BaseSettings):
+    # extra="ignore": .env is shared with docker-compose, which reads names that
+    # are not settings here (DB_PASSWORD, API_PORT).
+    # hide_input_in_errors: a rejected database_url or key would otherwise be
+    # printed in the startup traceback, and so in the container logs.
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
+        populate_by_name=True,
+        validate_assignment=True,
+        hide_input_in_errors=True,
+    )
+
     # Database
     database_url: str = Field(
         default_factory=get_database_url,
         description="PostgreSQL connection string"
     )
 
-    # Environment ("development" or "production"). When set to "production"
-    # the secret_key/admin_api_key validators raise on the default values
-    # instead of warning, so a misconfigured deploy fails fast.
-    environment: str = Field(
-        default=os.getenv("ENV", "development"),
+    # Environment ("development" or "production", in any case). When set to
+    # "production" the secret_key/admin_api_key validators raise on placeholder
+    # values instead of warning, so a misconfigured deploy fails fast. Any other
+    # value (e.g. "prod") is an error: it would silently skip that check. The
+    # alias makes ENV work from .env too, where os.getenv would not see it.
+    environment: Literal["development", "production"] = Field(
+        default="development",
+        validation_alias=AliasChoices("environment", "env"),
         description="Deployment environment: 'development' or 'production'"
     )
 
@@ -124,39 +164,34 @@ class Settings(BaseSettings):
         description="API key for admin endpoints"
     )
 
-    @validator("database_url")
-    def validate_database_url(cls, v):
-        if not v.startswith("postgresql://") and not v.startswith("postgresql+psycopg2://"):
+    @field_validator("environment", mode="before")
+    @classmethod
+    def normalize_environment(cls, v: object) -> object:
+        return v.strip().lower() if isinstance(v, str) else v
+
+    @field_validator("database_url")
+    @classmethod
+    def validate_database_url(cls, v: str) -> str:
+        # SQLAlchemy 2.1 defaults to psycopg 3. Keep existing deployment URLs
+        # on the psycopg2 driver shared by the app and Alembic.
+        if v.startswith("postgresql://"):
+            return v.replace("postgresql://", "postgresql+psycopg2://", 1)
+        if not v.startswith("postgresql+psycopg2://"):
             raise ValueError("database_url must be a PostgreSQL connection string")
         return v
 
-    @validator("secret_key")
-    def validate_secret_key(cls, v, values):
-        if v == "dev-secret-key-change-in-production":
-            if values.get("environment") == "production":
-                raise ValueError(
-                    "SECRET_KEY is the default placeholder but ENV=production — "
-                    "refusing to start. Set SECRET_KEY (or SECRET_KEY_FILE) to a real value."
-                )
-            import warnings
-            warnings.warn("Using default secret key - change for production!", UserWarning)
+    @field_validator("secret_key")
+    @classmethod
+    def validate_secret_key(cls, v: str, info: ValidationInfo) -> str:
+        check_placeholder_key("SECRET_KEY", v, info.data.get("environment"))
         return v
 
-    @validator("admin_api_key")
-    def validate_admin_api_key(cls, v, values):
-        if v == "dev-admin-key-change-in-production":
-            if values.get("environment") == "production":
-                raise ValueError(
-                    "ADMIN_API_KEY is the default placeholder but ENV=production — "
-                    "refusing to start. Set ADMIN_API_KEY (or ADMIN_API_KEY_FILE) to a real value."
-                )
-            import warnings
-            warnings.warn("Using default admin API key - change for production!", UserWarning)
+    @field_validator("admin_api_key")
+    @classmethod
+    def validate_admin_api_key(cls, v: str, info: ValidationInfo) -> str:
+        check_placeholder_key("ADMIN_API_KEY", v, info.data.get("environment"))
         return v
 
-    class Config:
-        env_file = ".env"
-        validate_assignment = True
 
 @lru_cache()
 def get_settings():

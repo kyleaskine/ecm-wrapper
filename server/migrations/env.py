@@ -18,8 +18,8 @@ config = context.config
 # Get settings
 settings = get_settings()
 
-# Set database URL from settings
-config.set_main_option("sqlalchemy.url", settings.database_url)
+# Alembic's ConfigParser interpolates percent signs in URL-encoded credentials.
+config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.

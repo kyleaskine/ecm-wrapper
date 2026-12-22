@@ -136,7 +136,7 @@ def get_recent_work_assignments(
     if filters:
         query = query.filter(and_(*filters))
 
-    return query.order_by(desc(WorkAssignment.created_at)).limit(limit).all()
+    return query.order_by(WorkAssignment.created_at.desc()).limit(limit).all()
 
 
 def get_active_work_assignments(db: Session, limit: int = 100):
@@ -154,7 +154,7 @@ def get_active_work_assignments(db: Session, limit: int = 100):
 
     return db.query(WorkAssignment).filter(
         WorkAssignment.status.in_(ACTIVE_WORK_STATUSES)
-    ).order_by(desc(WorkAssignment.created_at)).limit(limit).all()
+    ).order_by(WorkAssignment.created_at.desc()).limit(limit).all()
 
 
 def get_composites_by_completion(
@@ -234,7 +234,7 @@ def get_recent_factors(db: Session, limit: int = 10):
     return (
         db.query(Factor)
         .options(joinedload(Factor.composite))
-        .order_by(desc(Factor.created_at))
+        .order_by(Factor.created_at.desc())
         .limit(limit)
         .all()
     )
@@ -259,7 +259,7 @@ def get_recent_attempts(db: Session, limit: int = 100, method: Optional[str] = N
     if method:
         query = query.filter(ECMAttempt.method == method)
 
-    return query.order_by(desc(ECMAttempt.created_at)).limit(limit).all()
+    return query.order_by(ECMAttempt.created_at.desc()).limit(limit).all()
 
 
 # Newest attempts scanned first when looking for recently worked composites
@@ -288,7 +288,7 @@ def _recent_composite_ids(db: Session, count: int) -> List[int]:
         recent = db.query(
             ECMAttempt.composite_id, ECMAttempt.created_at
         ).order_by(
-            desc(ECMAttempt.created_at), desc(ECMAttempt.composite_id)
+            ECMAttempt.created_at.desc(), ECMAttempt.composite_id.desc()
         ).limit(window).subquery()
         latest = func.max(recent.c.created_at)
         ids = [row[0] for row in db.query(recent.c.composite_id).group_by(
@@ -374,7 +374,7 @@ def get_aggregated_attempts(
                 func.count(distinct(ECMAttempt.composite_id))
             ).scalar() or 0
         composite_ids = [row[0] for row in query.group_by(ECMAttempt.composite_id).order_by(
-            desc(func.max(ECMAttempt.created_at)), desc(ECMAttempt.composite_id)
+            func.max(ECMAttempt.created_at).desc(), ECMAttempt.composite_id.desc()
         ).offset(offset).limit(limit).all()]
 
     if not composite_ids:
@@ -401,7 +401,7 @@ def get_aggregated_attempts(
     # for the expandable detail rows
     attempts_by_composite: Dict[int, List[Any]] = {}
     if attempts_per_composite > 0:
-        newest_first: Tuple[Any, ...] = (desc(ECMAttempt.created_at), desc(ECMAttempt.id))
+        newest_first: Tuple[Any, ...] = (ECMAttempt.created_at.desc(), ECMAttempt.id.desc())
         ranked = db.query(
             ECMAttempt.id.label('id'),
             func.row_number().over(
@@ -530,7 +530,7 @@ def get_composite_with_details(db: Session, composite_id: int):
 
     attempts = db.query(ECMAttempt).filter(
         ECMAttempt.composite_id == composite_id
-    ).order_by(desc(ECMAttempt.created_at)).limit(50).all()
+    ).order_by(ECMAttempt.created_at.desc()).limit(50).all()
 
     factors = db.query(Factor).filter(
         Factor.composite_id == composite_id
@@ -561,7 +561,7 @@ def count_active_clients(db: Session, days: int = 7) -> int:
 
     since = datetime.utcnow() - timedelta(days=days)
 
-    return db.query(distinct(WorkAssignment.client_id)).filter(
+    return db.query(WorkAssignment.client_id).distinct().filter(
         and_(
             WorkAssignment.status.in_(ACTIVE_WORK_STATUSES),
             WorkAssignment.created_at >= since
@@ -627,8 +627,8 @@ def get_inactive_composites(db: Session, limit: int = 100, offset: int = 0):
 
     total = query.count()
     composites = query.order_by(
-        desc(Composite.priority),
-        desc(Composite.created_at)
+        Composite.priority.desc(),
+        Composite.created_at.desc()
     ).offset(offset).limit(limit).all()
 
     return composites, total
@@ -677,7 +677,7 @@ def get_outstanding_work_assignments(
 
     total = query.count()
     assignments = query.order_by(
-        desc(WorkAssignment.created_at)
+        WorkAssignment.created_at.desc()
     ).offset(offset).limit(limit).all()
 
     return assignments, total
@@ -711,7 +711,7 @@ def get_recently_added_composites(
 
     total = query.count()
     composites = query.order_by(
-        desc(Composite.created_at)
+        Composite.created_at.desc()
     ).offset(offset).limit(limit).all()
 
     return composites, total
@@ -769,7 +769,7 @@ def get_residues_filtered(
 
     total = query.count()
     residues = query.order_by(
-        desc(ECMResidue.created_at)
+        ECMResidue.created_at.desc()
     ).offset(offset).limit(limit).all()
 
     return residues, total

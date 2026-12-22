@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query
-from sqlalchemy import update
+from sqlalchemy import CursorResult, update
 from sqlalchemy.orm import Session, defer
 
 from ....database import get_db
@@ -372,6 +372,8 @@ def cleanup_old_attempt_logs(
             .where(ECMAttempt.raw_output.isnot(None))
             .values(raw_output=None)
         )
+        # A single UPDATE without RETURNING yields a cursor with a row count.
+        assert isinstance(result, CursorResult)
         rows_cleared = result.rowcount
 
     logger.info(

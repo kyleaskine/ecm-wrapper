@@ -33,6 +33,8 @@ services:
       # on the same host. Override API_HOST to expose externally if needed.
       - "${API_HOST:-127.0.0.1}:${API_PORT:-8000}:8000"
     environment:
+      # Refuses to start while SECRET_KEY or ADMIN_API_KEY is still a sample value.
+      ENV: production
       DATABASE_URL: postgresql://ecm_user:${DB_PASSWORD}@postgres:5432/ecm_distributed
       SECRET_KEY: ${SECRET_KEY}
       ADMIN_API_KEY: ${ADMIN_API_KEY}

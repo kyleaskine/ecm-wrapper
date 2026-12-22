@@ -3,7 +3,7 @@ Admin routes for managing ECM attempts (curves).
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse
-from sqlalchemy import desc, func
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ....database import get_db
@@ -35,7 +35,7 @@ def get_attempts_fragment(
 
     attempts = db.query(ECMAttempt).filter(
         ECMAttempt.composite_id == composite_id
-    ).order_by(desc(ECMAttempt.created_at)).limit(limit).all()
+    ).order_by(ECMAttempt.created_at.desc()).limit(limit).all()
 
     # Batch fetch factor counts for attempts that found factors
     attempt_ids = [a.id for a in attempts if a.factor_found]

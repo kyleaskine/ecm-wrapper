@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
 from slowapi import Limiter
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, desc, func, case, distinct
+from sqlalchemy import and_, desc, func, case
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timedelta
 
@@ -47,7 +47,7 @@ def dashboard(
         composites_query = composites_query.join(
             ProjectComposite, ProjectComposite.composite_id == Composite.id
         ).filter(ProjectComposite.project_id == project)
-    composites = composites_query.order_by(desc(Composite.created_at)).limit(50).all()
+    composites = composites_query.order_by(Composite.created_at.desc()).limit(50).all()
 
     # Get recent attempts (aggregated by composite), filtered by priority/project
     # attempts_per_composite=0 skips loading individual rows — those are lazy-loaded on expand
@@ -60,7 +60,7 @@ def dashboard(
         factors_query = factors_query.join(
             ProjectComposite, ProjectComposite.composite_id == Factor.composite_id
         ).filter(ProjectComposite.project_id == project)
-    factors = factors_query.order_by(desc(Factor.created_at)).limit(25).all()
+    factors = factors_query.order_by(Factor.created_at.desc()).limit(25).all()
 
     # Pre-fetch composites and attempts for factor rows (eliminates N+1 template queries)
     factor_composite_ids_set = list({f.composite_id for f in factors if f.composite_id})
@@ -515,7 +515,7 @@ def get_attempts_fragment_public(
 
     attempts = db.query(ECMAttempt).filter(
         ECMAttempt.composite_id == composite_id
-    ).order_by(desc(ECMAttempt.created_at)).limit(limit).all()
+    ).order_by(ECMAttempt.created_at.desc()).limit(limit).all()
 
     attempt_ids = [a.id for a in attempts if a.factor_found]
     factor_counts: dict = {}
@@ -622,6 +622,7 @@ def recent_curves(
     # Aggregated rows (dicts) when grouped, else ECMAttempt rows
     attempts: List[Any]
     factor_counts_by_attempt: Dict[int, int]
+    attempt_composites_by_id: Dict[int, Composite] = {}
     if group_by_composite:
         # SQL-level pagination and filtering - no large in-memory loads
         aggregated, composite_count = get_aggregated_attempts(
@@ -639,19 +640,17 @@ def recent_curves(
             query = query.filter(ECMAttempt.client_id == client_id)
 
         total = query.with_entities(func.count(ECMAttempt.id)).scalar() or 0
-        attempts = query.order_by(desc(ECMAttempt.created_at)).offset(offset).limit(limit).all()
+        attempts = query.order_by(ECMAttempt.created_at.desc()).offset(offset).limit(limit).all()
         factor_counts_by_attempt = {}
 
-    # Pre-fetch composites for non-grouped mode (eliminates N+1 template queries)
-    attempt_composites_by_id = {}
-    if not group_by_composite and attempts:
+        # Pre-fetch composites for non-grouped mode (eliminates N+1 template queries)
         comp_ids = list({a.composite_id for a in attempts if a.composite_id})
         if comp_ids:
             comps = db.query(Composite).filter(Composite.id.in_(comp_ids)).all()
             attempt_composites_by_id = {c.id: c for c in comps}
 
     # Get list of active clients for filter dropdown
-    clients_rows: List[Any] = db.query(distinct(ECMAttempt.client_id)).filter(
+    clients_rows: List[Any] = db.query(ECMAttempt.client_id).distinct().filter(
         ECMAttempt.client_id.isnot(None)
     ).order_by(ECMAttempt.client_id).limit(100).all()
     clients: List[str] = [c[0] for c in clients_rows if c[0]]
@@ -706,7 +705,7 @@ def recent_factors(
         query = query.filter(func.length(Factor.factor) <= max_digits)
 
     total = query.count()
-    factors = query.order_by(desc(Factor.created_at)).offset(offset).limit(limit).all()
+    factors = query.order_by(Factor.created_at.desc()).offset(offset).limit(limit).all()
 
     # Pre-fetch composites and attempts for factor rows (eliminates N+1 template queries)
     factor_composite_ids = list({f.composite_id for f in factors if f.composite_id})
@@ -723,7 +722,7 @@ def recent_factors(
         factor_attempts_by_id = {a.id: a for a in fa}
 
     # Get list of clients who have found factors for filter dropdown
-    clients_rows: List[Any] = db.query(distinct(ECMAttempt.client_id)).join(
+    clients_rows: List[Any] = db.query(ECMAttempt.client_id).distinct().join(
         Factor, Factor.found_by_attempt_id == ECMAttempt.id
     ).filter(ECMAttempt.client_id.isnot(None)).order_by(ECMAttempt.client_id).limit(100).all()
     clients: List[str] = [c[0] for c in clients_rows if c[0]]
