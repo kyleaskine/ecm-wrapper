@@ -14,7 +14,7 @@ class WorkAssignment(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)  # UUID for work assignment
     composite_id: Mapped[int] = mapped_column(ForeignKey("composites.id"), nullable=False)
-    client_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    client_id: Mapped[str] = mapped_column(String(255), nullable=False)
 
     # Work details
     method: Mapped[str] = mapped_column(String(50), nullable=False)  # 'ecm', 'pm1', 'pp1'
@@ -24,7 +24,7 @@ class WorkAssignment(Base, TimestampMixin):
 
     # Status tracking
     status: Mapped[str] = mapped_column(String(20), default='assigned', nullable=False)  # 'assigned', 'claimed', 'running', 'completed', 'failed', 'timeout'
-    priority: Mapped[int] = mapped_column(default=0, nullable=False, index=True)  # Higher = more priority
+    priority: Mapped[int] = mapped_column(default=0, nullable=False)  # Higher = more priority
 
     # Timing
     assigned_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)

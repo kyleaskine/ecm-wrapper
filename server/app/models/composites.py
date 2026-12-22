@@ -22,12 +22,12 @@ class Composite(Base, TimestampMixin):
     # Status fields
     is_complete: Mapped[Optional[bool]] = mapped_column(Boolean, default=None, nullable=True)  # Marks composite as sufficiently complete for OPN purposes
     is_fully_factored: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    is_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)  # Whether composite is available for work assignment
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)  # Whether composite is available for work assignment
 
     # T-level ECM progress tracking
-    target_t_level: Mapped[Optional[float]] = mapped_column(Float, nullable=True, index=True)  # Target t-level to achieve
+    target_t_level: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # Target t-level to achieve
     current_t_level: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)  # Current t-level achieved (includes prior_t_level if set)
-    prior_t_level: Mapped[Optional[float]] = mapped_column(Float, nullable=True, index=True)  # T-level from work done before import
+    prior_t_level: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # T-level from work done before import
     ecm_progress: Mapped[Optional[float]] = mapped_column(
         Float,
         Computed("current_t_level / NULLIF(target_t_level, 0)"),
@@ -36,7 +36,7 @@ class Composite(Base, TimestampMixin):
     )  # Generated column: current/target ratio (NULL if no target). Read-only.
 
     # Work priority
-    priority: Mapped[int] = mapped_column(default=0, nullable=False, index=True)
+    priority: Mapped[int] = mapped_column(default=0, nullable=False)
 
     # Add indexes for common queries
     # Note: current_composite has a PostgreSQL hash index created via migration

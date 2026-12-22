@@ -735,6 +735,29 @@ new indexes take over scans from some of these, such as
 `ix_composites_target_t_level`, so counts gathered earlier describe plans that
 no longer run.
 
+**Usage read 2026-12-22**, 12 days after the reset. Scans since then:
+
+| Index | Scans | Size | Outcome |
+|---|---|---|---|
+| `ix_composites_is_active` | 0 | 3.0 MB | dropped |
+| `ix_composites_prior_t_level` | 0 | 8.3 MB | dropped |
+| `ix_ecm_attempts_factor_found` | 0 | 6.8 MB | dropped |
+| `ix_work_assignments_composite_id` | 0 | 9.2 MB | dropped |
+| `ix_work_assignments_priority` | 0 | 4.3 MB | dropped |
+| `ix_composites_priority` | 8 | 3.1 MB | dropped |
+| `ix_work_assignments_client_id` | 9 | 4.8 MB | dropped |
+| `ix_composites_target_t_level` | 17 | 7.8 MB | dropped |
+| `ix_ecm_attempts_client_ip` | 144 | 5.1 MB | kept |
+| `ix_ecm_attempts_client_id` | 7,006 | 5.7 MB | kept |
+| `ix_ecm_attempts_composite_id` | 230,590 | 9.2 MB | kept |
+
+Migration `a7d3e9b1c5f2` drops eight (about 47 MB): the five unused ones, and
+three barely used ones that are the leading column of a wider index. On the
+production copy, 11 representative queries kept their speed without the eight,
+moving to the wider indexes where needed. `ix_ecm_attempts_client_id` and
+`ix_ecm_attempts_composite_id` are also leading columns of wider indexes, but
+are busy, so they stay.
+
 When mirroring the drops in the models, also remove `index=True` from the
 primary keys in `attempts.py`, `composites.py`, `factors.py`, `residues.py`
 and `projects.py`. Each declares an `ix_<table>_id` index that duplicates its
@@ -868,6 +891,7 @@ The existing tests pass.
    Recommendation: remove it once the log check confirms the restarts.
    Decided 2026-12-10: raised to 100,000 instead of removed (see item 7).
 4. **Dropping the conditional indexes** in item 8, after the usage query.
+   Eight of the eleven are dropped by `a7d3e9b1c5f2` (written 2026-12-22).
 5. **Public page cache** (item 4b): in the app or in nginx, or skipped if the
    access logs show little crawler traffic. Decided 2026-11-24: skipped for
    now, with a warning on the admin dashboard (see item 4).

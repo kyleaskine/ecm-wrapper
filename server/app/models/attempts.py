@@ -119,7 +119,6 @@ class ECMAttempt(Base, TimestampMixin):
     __table_args__ = (
         Index('ix_ecm_attempts_composite_method', 'composite_id', 'method'),
         Index('ix_ecm_attempts_client_status', 'client_id', 'status'),
-        Index('ix_ecm_attempts_factor_found', 'factor_found'),
         # Newest-first listings and 24h counts; composite_id makes the dashboards'
         # recently-worked-composites lookup an index-only scan
         Index('ix_ecm_attempts_created_composite', 'created_at', 'composite_id'),
