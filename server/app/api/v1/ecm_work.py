@@ -23,6 +23,7 @@ from ...config import get_settings
 from ...schemas.submit import MAX_B1
 from ...constants import get_b1_above_tlevel, ACTIVE_WORK_STATUSES, PENDING_RESIDUE_STATUSES
 from ...constants import ECM_WORK_TIMEOUT_DESCRIPTION, MIN_BATCH_B1, default_ecm_claim_timeout_hours, get_next_step_b1
+from ...constants import DEFAULT_P1_CLAIM_TIMEOUT_DAYS, MAX_CLIENT_ID_LEN, MAX_WORK_TIMEOUT_DAYS
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -73,14 +74,14 @@ def _exclude_busy_composites(db: Session, query: Query) -> Query:
 
 @router.get("/ecm-work")
 def get_ecm_work(
-    client_id: str,
+    client_id: str = QueryParam(max_length=MAX_CLIENT_ID_LEN),
     priority: Optional[int] = None,
     min_target_tlevel: Optional[float] = None,
     max_target_tlevel: Optional[float] = None,
     max_current_tlevel: Optional[float] = None,
     min_digits: Optional[int] = None,
     max_digits: Optional[int] = None,
-    timeout_days: Optional[int] = QueryParam(default=None, ge=1, description=ECM_WORK_TIMEOUT_DESCRIPTION),
+    timeout_days: Optional[int] = QueryParam(default=None, ge=1, le=MAX_WORK_TIMEOUT_DAYS, description=ECM_WORK_TIMEOUT_DESCRIPTION),
     work_type: str = "standard",
     project: Optional[str] = None,
     stage1_only: bool = QueryParam(default=False, description="The client runs one GPU batch (--stage1-only, --one-batch): its automatic B1 is at least 250,000"),
@@ -316,14 +317,14 @@ def _pm1pp1_exists_subquery(db: Session, method_name: str, required_b1_expr):
 
 @router.get("/p1-work")
 def get_p1_work(
-    client_id: str,
+    client_id: str = QueryParam(max_length=MAX_CLIENT_ID_LEN),
     method: str = "p1",
     priority: Optional[int] = None,
     min_target_tlevel: Optional[float] = None,
     max_target_tlevel: Optional[float] = None,
     min_digits: Optional[int] = None,
     max_digits: Optional[int] = None,
-    timeout_days: int = 1,
+    timeout_days: int = QueryParam(default=DEFAULT_P1_CLAIM_TIMEOUT_DAYS, ge=1, le=MAX_WORK_TIMEOUT_DAYS),
     work_type: str = "standard",
     project: Optional[str] = None,
     db: Session = Depends(get_db),

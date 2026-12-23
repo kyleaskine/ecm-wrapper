@@ -17,6 +17,14 @@ ACTIVE_WORK_STATUSES = ['assigned', 'claimed', 'running']
 # (/ecm-work, /p1-work) and marks the residue as still in play.
 PENDING_RESIDUE_STATUSES = ['available', 'claimed']
 
+# Column limits, checked on input so a value that cannot be stored gets a 422
+# instead of failing in the database as a 500.
+MAX_CLIENT_ID_LEN = 255  # client_id and claimed_by are VARCHAR(255)
+MAX_INT4 = 2**31 - 1     # INTEGER columns, such as curve counts
+
+# /p1-work's default claim: one assignment is one sweep, whatever its B1
+DEFAULT_P1_CLAIM_TIMEOUT_DAYS = 1
+
 # Shared by ECM work assignments and stage-2 residue claims.
 # Ascending (minimum B1, default claim hours). Explicit API overrides remain
 # exact durations; these tiers apply only when the client omits a timeout.
@@ -26,6 +34,14 @@ ECM_CLAIM_TIMEOUT_TIERS = (
     (2_900_000_000, 120),
 )
 MAX_RESIDUE_CLAIM_TIMEOUT_HOURS = 14 * 24
+# Explicit client timeouts for /ecm-work and /p1-work: the same ceiling.
+# Below 1, an assignment is created already expired: the per-client quota
+# ignores it while the busy filter still skips its composite.
+MAX_WORK_TIMEOUT_DAYS = MAX_RESIDUE_CLAIM_TIMEOUT_HOURS // 24
+# Admin reservations for external work. NFS claims run for months
+# (opn-tracker: up to 90 days, extendable 30 at a time), so ten years only
+# guards the date arithmetic.
+MAX_RESERVATION_HOURS = 10 * 365 * 24
 RESIDUE_CLAIM_TIMEOUT_DESCRIPTION = (
     f"Hours until claim expires. Default {ECM_CLAIM_TIMEOUT_TIERS[0][1]}h; "
     + "; ".join(

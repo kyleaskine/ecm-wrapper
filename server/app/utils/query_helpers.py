@@ -157,6 +157,27 @@ def get_active_work_assignments(db: Session, limit: int = 100):
     ).order_by(WorkAssignment.created_at.desc()).limit(limit).all()
 
 
+def get_project_names(db: Session, composite_ids: List[int]) -> Dict[int, List[str]]:
+    """
+    Names of the projects each composite belongs to, in one query.
+
+    Composites in no project are absent from the result.
+    """
+    from ..models.projects import Project, ProjectComposite
+
+    names: Dict[int, List[str]] = {}
+    if not composite_ids:
+        return names
+    rows = db.query(ProjectComposite.composite_id, Project.name).join(
+        Project, Project.id == ProjectComposite.project_id
+    ).filter(
+        ProjectComposite.composite_id.in_(composite_ids)
+    ).order_by(Project.name).all()
+    for composite_id, name in rows:
+        names.setdefault(composite_id, []).append(name)
+    return names
+
+
 def get_composites_by_completion(
     db: Session,
     limit: int = 50,
@@ -181,8 +202,8 @@ def get_composites_by_completion(
     if not include_factored:
         filters.append(Composite.is_fully_factored == False)
 
-    # Use indexed ecm_progress column for efficient sorting in SQL
-    # ecm_progress is a generated column: current_t_level / target_t_level
+    # ecm_progress is a generated column: current_t_level / target_t_level.
+    # Unfactored lists read ix_composites_progress_ranking in order.
     return query.filter(and_(*filters)).order_by(
         Composite.ecm_progress.desc().nulls_last()
     ).limit(limit).all()
@@ -627,8 +648,11 @@ def get_inactive_composites(db: Session, limit: int = 100, offset: int = 0):
 
     total = query.count()
     composites = query.order_by(
+        # id last: one bulk upload gives every composite the same created_at,
+        # and without a unique key tied rows move between pages
         Composite.priority.desc(),
-        Composite.created_at.desc()
+        Composite.created_at.desc(),
+        Composite.id.desc()
     ).offset(offset).limit(limit).all()
 
     return composites, total
@@ -711,7 +735,8 @@ def get_recently_added_composites(
 
     total = query.count()
     composites = query.order_by(
-        Composite.created_at.desc()
+        Composite.created_at.desc(),
+        Composite.id.desc()
     ).offset(offset).limit(limit).all()
 
     return composites, total

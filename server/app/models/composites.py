@@ -12,7 +12,7 @@ class Composite(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     number: Mapped[str] = mapped_column(Text, nullable=False, unique=True)  # Original mathematical form (e.g., "2^1223-1")
-    current_composite: Mapped[str] = mapped_column(Text, nullable=False)  # Current composite being factored (gets smaller as we find factors) - hash index added in migration
+    current_composite: Mapped[str] = mapped_column(Text, nullable=False)  # Current composite being factored (gets smaller as we find factors)
     digit_length: Mapped[int] = mapped_column(nullable=False, index=True)
 
     # SNFS tracking
@@ -31,17 +31,18 @@ class Composite(Base, TimestampMixin):
     ecm_progress: Mapped[Optional[float]] = mapped_column(
         Float,
         Computed("current_t_level / NULLIF(target_t_level, 0)"),
-        nullable=True,
-        index=True
+        nullable=True
     )  # Generated column: current/target ratio (NULL if no target). Read-only.
 
     # Work priority
     priority: Mapped[int] = mapped_column(default=0, nullable=False)
 
-    # Add indexes for common queries
-    # Note: current_composite has a PostgreSQL hash index created via migration
-    # (not defined here because hash indexes are PostgreSQL-specific and break SQLite tests)
+    # Indexes for common queries. Declare every index the migrations create:
+    # alembic autogenerate proposes dropping any it finds only in the database.
     __table_args__ = (
+        # Submissions look composites up by value. A hash index, because the
+        # values can be longer than a btree entry allows; SQLite ignores the option.
+        Index('ix_composites_current_composite', 'current_composite', postgresql_using='hash'),
         Index('ix_composites_factored_status', 'is_fully_factored', 'is_complete'),
         Index('ix_composites_t_level_progress', 'target_t_level', 'current_t_level'),
         Index('ix_composites_priority_work', 'priority', 'is_fully_factored'),
@@ -56,4 +57,9 @@ class Composite(Base, TimestampMixin):
         Index('ix_composites_p1_work', 'target_t_level', 'created_at',
               postgresql_where=text("is_active AND NOT is_fully_factored")),
         Index('ix_composites_created_at', 'created_at'),  # newest-first listings
+        # Highest-progress-first lists (/composites/top-progress, admin
+        # dashboard). The order must match the queries' DESC NULLS LAST exactly.
+        # PostgreSQL only: SQLite rejects NULLS LAST in an index.
+        Index('ix_composites_progress_ranking', text('ecm_progress DESC NULLS LAST'),
+              postgresql_where=text("NOT is_fully_factored")).ddl_if(dialect='postgresql'),
     )

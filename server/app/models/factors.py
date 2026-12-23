@@ -12,7 +12,7 @@ class Factor(Base, TimestampMixin):
     __tablename__ = "factors"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    composite_id: Mapped[int] = mapped_column(ForeignKey("composites.id"), nullable=False)
+    composite_id: Mapped[int] = mapped_column(ForeignKey("composites.id"), nullable=False, index=True)
     factor: Mapped[str] = mapped_column(Text, nullable=False)  # Store as string for arbitrary precision
     is_prime: Mapped[Optional[bool]] = mapped_column(Boolean, default=None, nullable=True)  # NULL until primality tested
     found_by_attempt_id: Mapped[Optional[int]] = mapped_column(ForeignKey("ecm_attempts.id"), nullable=True)

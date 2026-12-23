@@ -61,8 +61,9 @@ def get_latest_factors(
     # Get total count
     total = query.count()
 
-    # Order by created_at descending (newest first) and apply pagination
-    query = query.order_by(Factor.created_at.desc())
+    # Newest first; factors of one submission share created_at, so id breaks
+    # the tie and no page skips or repeats one
+    query = query.order_by(Factor.created_at.desc(), Factor.id.desc())
     query = query.offset(offset).limit(limit)
 
     # Execute query

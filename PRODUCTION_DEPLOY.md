@@ -245,12 +245,54 @@ docker-compose -f docker-compose.prod.yml.active exec api alembic upgrade head
 
 ## Rollback Procedure
 
+### First: does the rollback remove a migration?
+
+The database records the last migration applied. Code that lacks that
+migration's file cannot start: `alembic upgrade head` fails with "Can't locate
+revision identified by '...'". List the migrations the rollback would remove:
+```bash
+git diff --name-only --diff-filter=A COMMIT_HASH HEAD -- server/migrations/versions
+```
+If the list is empty, use either option below as it stands.
+
+If it is not, choose one:
+- **Keep the newer schema** (usual for index changes; older code runs on it).
+  Revert the code but keep the migration files:
+  ```bash
+  git revert --no-commit BAD_COMMIT
+  git checkout HEAD -- server/migrations/versions/   # undo the revert there
+  git commit
+  ```
+  To undo a schema change as well, add a new migration that reverses it.
+- **Restore the older schema.** Downgrade while the current code still runs,
+  then roll back. The target is the `down_revision` of the oldest file listed:
+  ```bash
+  ssh deploy@server
+  cd ~/ecm-distributed/server
+  docker-compose -f docker-compose.prod.yml.active exec api alembic downgrade TARGET_REVISION
+  ```
+  If the downgrade is interrupted, run it again: index migrations commit each
+  statement separately, and a second run finishes the job.
+
+The automatic deploy runs the migrations before it stops the running version,
+so a rollback that skips this step fails the deploy and leaves the current
+version up. A manual rollback (Option 2) stops the old container first; if it
+is already stuck, record the target's revision from the target code; the
+container then starts on its next restart:
+`docker-compose -f docker-compose.prod.yml.active run --rm api alembic stamp --purge TARGET_REVISION`.
+This changes only the recorded revision: the schema stays as the newer
+migrations left it, so check that the older code works with it.
+
 ### Option 1: Via GitHub Actions (Recommended)
 ```bash
-# On your local machine, rollback the repository
+# On your local machine. Revert (see above if a migration is involved):
+git revert BAD_COMMIT
+git push origin main  # Triggers automatic deployment
+
+# Or go back to an earlier commit
 git log --oneline  # Find previous working commit
 git reset --hard COMMIT_HASH
-git push origin main --force  # Triggers automatic deployment
+git push origin main --force
 
 # OR manually trigger deployment from GitHub Actions UI
 # - Go to Actions tab → "Deploy to Digital Ocean"

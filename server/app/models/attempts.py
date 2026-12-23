@@ -13,7 +13,7 @@ class ECMAttempt(Base, TimestampMixin):
     __tablename__ = "ecm_attempts"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    composite_id: Mapped[int] = mapped_column(ForeignKey("composites.id"), nullable=False)
+    composite_id: Mapped[int] = mapped_column(ForeignKey("composites.id"), nullable=False, index=True)
     client_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     client_ip: Mapped[Optional[str]] = mapped_column(String(45), nullable=True, index=True)  # IPv4 or IPv6
 

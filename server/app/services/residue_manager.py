@@ -674,7 +674,9 @@ class ResidueManager:
         Returns:
             None if the completion is valid, otherwise a human-readable reason.
         """
-        if stage2_attempt.factor_found is not None:
+        # Truthiness, not `is not None`: rows stored before submissions turned
+        # "" into NULL have factor_found = '' and found nothing
+        if stage2_attempt.factor_found:
             return None
 
         min_curves_required = int(0.75 * residue.curve_count)
@@ -720,7 +722,7 @@ class ResidueManager:
             # Exclude stage 1-only attempts (b2=0); NULL b2 means GMP-ECM default
             or_(ECMAttempt.b2.is_(None), ECMAttempt.b2 != 0),
         ).order_by(
-            ECMAttempt.factor_found.isnot(None).desc(),
+            and_(ECMAttempt.factor_found.isnot(None), ECMAttempt.factor_found != '').desc(),
             ECMAttempt.curves_completed.desc(),
             ECMAttempt.id.asc()
         ).all()

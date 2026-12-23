@@ -72,7 +72,8 @@ def test_explicit_timeout_remains_an_exact_override(client, db_session, days):
 
 
 @pytest.mark.parametrize('invalid', [
-    {'timeout_days': 0}, {'timeout_days': -1}, {'requested_b1': 0},
+    {'timeout_days': 0}, {'timeout_days': -1}, {'timeout_days': 15},
+    {'timeout_days': 10**9}, {'requested_b1': 0},
 ])
 def test_invalid_request_does_not_assign_work(client, db_session, invalid):
     make_composite()
@@ -81,6 +82,34 @@ def test_invalid_request_does_not_assign_work(client, db_session, invalid):
     })
     assert response.status_code == 422
     assert db_session.query(WorkAssignment).count() == 0
+
+
+# 0 or less made an assignment that was already expired: the per-client quota
+# skipped it while the busy filter still blocked the composite, so one client
+# could reserve every composite. 10**9 days overflowed the date (500).
+@pytest.mark.parametrize('timeout_days', [0, -1, 15, 10**9])
+def test_p1_timeout_out_of_range_rejected(client, db_session, timeout_days):
+    create_composite('1' * 59 + '3', target_t_level=30.0)
+    response = client.get('/api/v1/p1-work', params={'client_id': 'p1', 'timeout_days': timeout_days})
+    assert response.status_code == 422
+    assert db_session.query(WorkAssignment).count() == 0
+
+
+def test_p1_longest_timeout_accepted(client, db_session):
+    create_composite('1' * 59 + '3', target_t_level=30.0)
+    data = client.get('/api/v1/p1-work', params={'client_id': 'p1', 'timeout_days': 14}).json()
+    assignment = db_session.get(WorkAssignment, data['work_id'])
+    assert abs(assignment.expires_at - assignment.assigned_at - timedelta(days=14)) < timedelta(seconds=5)
+
+
+@pytest.mark.parametrize('hours, status', [(0, 422), (10 * 365 * 24 + 1, 422), (720, 200)])
+def test_reservation_duration_bounds(admin_client, hours, status):
+    composite = create_composite('1' * 59 + '3', target_t_level=30.0)
+    response = admin_client.post('/api/v1/admin/work/reserve', json={
+        'composite_identifier': str(composite['id']), 'client_id': 'opn-nfs',
+        'method': 'nfs', 'duration_hours': hours,
+    })
+    assert response.status_code == status, response.text
 
 
 @pytest.mark.parametrize('current_t, b1, days', [
@@ -129,3 +158,16 @@ def test_requested_b1_beyond_storable_range_is_rejected(client, db_session):
     })
     assert response.status_code == 422
     assert db_session.query(WorkAssignment).count() == 0
+
+
+@pytest.mark.parametrize('method', ['pm1', 'pp1', 'p1'])
+def test_p1_assignment_estimate_is_its_claim(client, db_session, method):
+    # /p1-work stores 'p1' for P-1 and P+1 together; it used to fall through
+    # to the 30-minute default for unknown methods
+    create_composite('1' * 59 + '3', target_t_level=30.0)
+    data = client.get('/api/v1/p1-work', params={'client_id': 'p1', 'method': method}).json()
+    assignment = db_session.get(WorkAssignment, data['work_id'])
+    assert assignment.method == method
+    assert assignment.estimated_time_minutes == 24 * 60
+    # assigned_at is stamped at insert, a moment after expires_at is computed
+    assert abs(assignment.expires_at - assignment.assigned_at - timedelta(days=1)) < timedelta(seconds=5)

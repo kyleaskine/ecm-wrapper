@@ -79,16 +79,27 @@ buffers.
 - Do not call or recommend the recalculate-all-t-levels maintenance endpoint.
   It takes hours on the droplet. Recalculate per composite with
   `CompositeService.update_t_level(db, composite_id)`.
-- Schema changes go through Alembic (current head `e5b1c9d7a2f4`) and are
+- Schema changes go through Alembic (current head `b4d8f2a6c0e1`) and are
   mirrored in `app/models/`. The test suite runs on in-memory SQLite, so every
   PostgreSQL-only index option needs its SQLite counterpart or must live only
   in the migration. Follow `uq_work_assignments_one_active_per_composite`
   (`postgresql_where` plus `sqlite_where`) and the hash index on
   `current_composite` (migration only).
-- Migrations run at container start (`alembic upgrade head`). Every index here
-  builds in under 250 ms on the dev machine at production size, so plain
-  `CREATE INDEX` inside the migration transaction is fine. Do not use
-  `CONCURRENTLY`.
+- Migrations run in the deploy, before the old container stops (see
+  `.github/workflows/deploy.yml`), and again, as a no-op, at container start.
+  Index changes use `CREATE`/`DROP INDEX CONCURRENTLY` outside a transaction
+  (`f6204945eb74` onwards), so submissions keep working while they run. (This
+  rule used to say plain `CREATE INDEX` in the transaction; every index here
+  builds in under 250 ms at production size, but the build would still block
+  writes.) Because each statement commits on its own, an interrupted
+  migration stops part way:
+  - An interrupted upgrade is finished by the next `alembic upgrade head`.
+  - An interrupted downgrade leaves alembic at the newer revision with some
+    indexes back, so `alembic upgrade head` does nothing. Run the same
+    downgrade again; it finishes the job.
+  A cancelled `CREATE INDEX CONCURRENTLY` leaves an invalid index behind;
+  every migration drops one before building, since `IF NOT EXISTS` would
+  keep it.
 - After code changes run `venv/bin/python -m pytest tests/ -v`,
   `venv/bin/python -m mypy app/` and
   `pyright --pythonpath venv/bin/python app/` from `server/`.
@@ -758,6 +769,23 @@ moving to the wider indexes where needed. `ix_ecm_attempts_client_id` and
 `ix_ecm_attempts_composite_id` are also leading columns of wider indexes, but
 are busy, so they stay.
 
+**`ix_composites_ecm_progress` replaced (2026-12-23, `b4d8f2a6c0e1`).** The
+highest-progress-first lists sort by `ecm_progress DESC NULLS LAST`, which an
+ascending index scanned backwards cannot produce (it returns NULLs first). Every
+list read the whole table: 6,362 buffers and 33–40 ms on the copy, with no
+captured statement using the index. `ix_composites_progress_ranking` is
+`(ecm_progress DESC NULLS LAST) WHERE NOT is_fully_factored`, the lists' own
+order and default filter. With it, `POST /composites/top-progress` at
+`limit: 1000` takes 74 ms on the copy (2,123 ms before, most of it from looking
+up project names one composite at a time, now one query), and the admin
+dashboard 50 ms (105).
+
+The same review found three indexes missing from the models
+(`ix_composites_current_composite`, `ix_ecm_attempts_composite_id`,
+`ix_factors_composite_id`), which autogenerate would have proposed dropping.
+They are declared now, and `alembic check` against a migrated database reports
+no differences.
+
 When mirroring the drops in the models, also remove `index=True` from the
 primary keys in `attempts.py`, `composites.py`, `factors.py`, `residues.py`
 and `projects.py`. Each declares an `ix_<table>_id` index that duplicates its
@@ -923,7 +951,8 @@ After deploying index migrations, run `ANALYZE` once on `composites`,
 5. Item 4 (implemented 2026-11-24 as `9eff7cc1af07`; 4b skipped, with a
    load warning on the admin dashboard instead).
 6. Items 7–9 as Kyle decides. Item 8's unconditional drops can go with step 1.
-   Its conditional drops wait for usage numbers collected after step 5.
+   Its conditional drops waited for usage numbers collected after step 5, and
+   eight of them went in `a7d3e9b1c5f2` (2026-12-22).
    Item 7 (limit raised to 100,000) ships with item 4; item 9 needed no change.
 
 ## Appendix A: the production copy

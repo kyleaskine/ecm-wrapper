@@ -33,6 +33,8 @@ OLD = 'ix_ecm_attempts_created_at'
 def _drop_if_invalid(name: str) -> None:
     """A failed CREATE INDEX CONCURRENTLY leaves an invalid index behind,
     which IF NOT EXISTS would then keep."""
+    if op.get_context().as_sql:
+        return  # alembic --sql: no database to look in
     invalid = op.get_bind().execute(sa.text(
         "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
         "WHERE c.relname = :name AND NOT i.indisvalid "

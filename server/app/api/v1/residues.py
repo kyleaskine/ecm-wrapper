@@ -17,7 +17,7 @@ import logging
 
 from ...database import get_db, SessionLocal
 from ...dependencies import get_residue_manager
-from ...constants import MAX_RESIDUE_CLAIM_TIMEOUT_HOURS, RESIDUE_CLAIM_TIMEOUT_DESCRIPTION
+from ...constants import MAX_CLIENT_ID_LEN, MAX_RESIDUE_CLAIM_TIMEOUT_HOURS, RESIDUE_CLAIM_TIMEOUT_DESCRIPTION
 from ...models.attempts import ECMAttempt
 from ...models.residues import ECMResidue
 from ...models.composites import Composite
@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 @router.post("/upload", response_model=ResidueUploadResponse)
 def upload_residue(
     file: UploadFile = File(..., description="ECM residue file from stage 1"),
-    client_id: str = Header(..., alias="X-Client-ID", description="Client identifier"),
+    client_id: str = Header(..., alias="X-Client-ID", max_length=MAX_CLIENT_ID_LEN, description="Client identifier"),
     stage1_attempt_id: Optional[int] = Query(None, description="ID of stage 1 ECM attempt to link"),
     b1: Optional[int] = Query(None, ge=250000, description="B1 if residues are from Prime95/mprime"),
     db: Session = Depends(get_db),
@@ -147,7 +147,7 @@ def upload_residue(
 
 @router.get("/work", response_model=ResidueWorkResponse)
 def get_residue_work(
-    client_id: str = Header(..., alias="X-Client-ID", description="Client identifier"),
+    client_id: str = Header(..., alias="X-Client-ID", max_length=MAX_CLIENT_ID_LEN, description="Client identifier"),
     min_target_tlevel: Optional[float] = Query(None, description="Minimum target t-level"),
     max_target_tlevel: Optional[float] = Query(None, description="Maximum target t-level"),
     min_priority: Optional[int] = Query(None, description="Minimum composite priority"),
@@ -298,7 +298,7 @@ def get_residue_work(
 @router.get("/{residue_id}/download")
 async def download_residue(
     residue_id: int,
-    client_id: str = Header(..., alias="X-Client-ID", description="Client identifier"),
+    client_id: str = Header(..., alias="X-Client-ID", max_length=MAX_CLIENT_ID_LEN, description="Client identifier"),
 ):
     """
     Download a residue file for stage 2 processing.
@@ -353,7 +353,7 @@ async def download_residue(
 def complete_residue(
     residue_id: int,
     request: ResidueCompleteRequest,
-    client_id: str = Header(..., alias="X-Client-ID", description="Client identifier"),
+    client_id: str = Header(..., alias="X-Client-ID", max_length=MAX_CLIENT_ID_LEN, description="Client identifier"),
     db: Session = Depends(get_db),
     residue_manager: ResidueManager = Depends(get_residue_manager)
 ):
@@ -442,7 +442,7 @@ def complete_residue(
 @router.delete("/{residue_id}/claim")
 def abandon_residue_claim(
     residue_id: int,
-    client_id: str = Header(..., alias="X-Client-ID", description="Client identifier"),
+    client_id: str = Header(..., alias="X-Client-ID", max_length=MAX_CLIENT_ID_LEN, description="Client identifier"),
     db: Session = Depends(get_db),
     residue_manager: ResidueManager = Depends(get_residue_manager)
 ):

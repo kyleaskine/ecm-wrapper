@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from ....database import get_db
 from ....dependencies import verify_admin_key, verify_admin_key_html, get_composite_service
 from ....schemas.composites import BulkCompositeRequest
-from ....services.composites import CompositeService
+from ....services.composites import BulkLoadRejectedError, CompositeService
 from ....templates import templates
 from ....utils.errors import get_or_404, not_found_error
 from ....utils.transactions import transaction_scope
@@ -92,6 +92,8 @@ def upload_composites(
             "source_type": source_type,
             **stats
         }
+    except BulkLoadRejectedError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     except Exception as e:
         logger.error("File upload error: %s", str(e), exc_info=True)
         raise HTTPException(
@@ -117,6 +119,8 @@ def bulk_add_composites(
                 default_priority=default_priority, project_name=project_name
             )
         return {"input_count": len(numbers), **stats}
+    except BulkLoadRejectedError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     except Exception as e:
         logger.error("Bulk add error: %s", str(e), exc_info=True)
         raise HTTPException(
@@ -159,6 +163,8 @@ def bulk_add_composites_structured(
             )
 
         return {"input_count": len(request.composites), **stats}
+    except BulkLoadRejectedError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     except Exception as e:
         logger.error("Bulk structured upload error: %s", str(e), exc_info=True)
         raise HTTPException(

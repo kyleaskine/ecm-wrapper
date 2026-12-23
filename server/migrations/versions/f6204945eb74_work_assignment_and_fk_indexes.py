@@ -69,6 +69,8 @@ DUPLICATE_INDEXES: List[Tuple[str, str, List[str]]] = [
 def _drop_if_invalid(name: str) -> None:
     """A failed CREATE INDEX CONCURRENTLY leaves an invalid index behind,
     which IF NOT EXISTS would then keep."""
+    if op.get_context().as_sql:
+        return  # alembic --sql: no database to look in
     invalid = op.get_bind().execute(sa.text(
         "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
         "WHERE c.relname = :name AND NOT i.indisvalid "
@@ -92,8 +94,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    is_postgres = op.get_bind().dialect.name == 'postgresql'
     with op.get_context().autocommit_block():
         for name, table, columns in DUPLICATE_INDEXES:
+            if is_postgres:
+                _drop_if_invalid(name)
             op.create_index(name, table, columns, if_not_exists=True,
                             postgresql_concurrently=True)
         for name, table, _, _ in reversed(NEW_INDEXES):

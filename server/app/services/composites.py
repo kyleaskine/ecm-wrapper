@@ -13,6 +13,7 @@ import logging
 from datetime import datetime
 from typing import Optional, Tuple, Dict, Any, List, Union, cast
 
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import and_, func, or_, case
 
@@ -28,6 +29,10 @@ from .composite_loader import CompositeLoader
 from ..constants import ACTIVE_WORK_STATUSES
 
 logger = logging.getLogger(__name__)
+
+
+class BulkLoadRejectedError(Exception):
+    """The database rejected items of a bulk load and nothing was stored."""
 
 
 class CompositeService:
@@ -284,6 +289,7 @@ class CompositeService:
         - All ECM attempts
         - All factors
         - All work assignments (active ones are cancelled)
+        - Its project memberships (the projects stay)
         - The composite itself
 
         Args:
@@ -328,13 +334,19 @@ class CompositeService:
             WorkAssignment.composite_id == composite_id
         ).delete()
 
+        project_links_deleted = db.query(ProjectComposite).filter(
+            ProjectComposite.composite_id == composite_id
+        ).delete()
+
         # Delete the composite
         db.delete(composite)
         db.flush()  # Make changes visible within transaction
 
         logger.info(
-            "Deleted composite %s (reason: %s): %d attempts, %d factors, %d work assignments, %d residues",
-            composite_id, reason, attempts_deleted, factors_deleted, work_deleted, residues_deleted
+            "Deleted composite %s (reason: %s): %d attempts, %d factors, %d work assignments, "
+            "%d residues, %d project links",
+            composite_id, reason, attempts_deleted, factors_deleted, work_deleted,
+            residues_deleted, project_links_deleted
         )
 
         return {
@@ -345,7 +357,8 @@ class CompositeService:
             "deleted_attempts": attempts_deleted,
             "deleted_factors": factors_deleted,
             "deleted_work_assignments": work_deleted,
-            "deleted_residues": residues_deleted
+            "deleted_residues": residues_deleted,
+            "deleted_project_links": project_links_deleted
         }
 
     # ==================== Status Updates ====================
@@ -627,6 +640,11 @@ class CompositeService:
             - updated_composites: Number of composites updated with new data
             - invalid_numbers: Number of invalid entries
             - errors: List of error messages
+
+        Raises:
+            BulkLoadRejectedError: If the database rejected items and nothing
+                was stored. Other per-item failures are only reported in the
+                statistics, so the remaining items still load.
         """
         logger.info(
             "bulk_load_composites: source_type=%s, project_name=%s",
@@ -680,49 +698,89 @@ class CompositeService:
             logger.info("Processing %d numbers from source", len(numbers_data))
 
             # Process each number
+            rejected = 0
             for item in numbers_data:
                 try:
-                    number = item['number']
-                    composite, created, updated = self.get_or_create_composite(
-                        db, number,
-                        current_composite=item.get('current_composite'),
-                        has_snfs_form=item.get('has_snfs_form'),  # None if not provided
-                        snfs_difficulty=item.get('snfs_difficulty'),
-                        is_complete=item.get('is_complete'),
-                        is_fully_factored=item.get('is_fully_factored'),
-                        priority=item.get('priority', default_priority),
-                        is_active=item.get('is_active'),
-                        prior_t_level=item.get('prior_t_level')
+                    created, updated, added_to_project = self._load_item(
+                        db, item, default_priority, project
                     )
-
-                    if created:
-                        stats['new_composites'] += 1
-                    else:
-                        stats['existing_composites'] += 1
-                        if updated:
-                            stats['updated_composites'] += 1
-
-                    # Associate with project if specified
-                    if project:
-                        _, association_created = self.add_composite_to_project(
-                            db, composite.id, project.id, default_priority
-                        )
-                        if association_created:
-                            stats['composites_added_to_project'] += 1
-                        else:
-                            stats['composites_already_in_project'] += 1
-
                 except Exception as e:
                     stats['invalid_numbers'] += 1
-                    error_msg = f"Error processing {item.get('number', 'unknown')[:50]}...: {str(e)}"
+                    reason = str(e)
+                    if isinstance(e, SQLAlchemyError):
+                        rejected += 1
+                        # The driver's own first line: the full message
+                        # repeats the statement and every parameter
+                        reason = str(getattr(e, 'orig', None) or e).split('\n', 1)[0]
+                    error_msg = f"Error processing {item.get('number', 'unknown')[:50]}...: {reason}"
                     stats['errors'].append(error_msg)
                     logger.error(error_msg)
+                    continue
 
+                if created:
+                    stats['new_composites'] += 1
+                else:
+                    stats['existing_composites'] += 1
+                    if updated:
+                        stats['updated_composites'] += 1
+                if added_to_project is not None:
+                    if added_to_project:
+                        stats['composites_added_to_project'] += 1
+                    else:
+                        stats['composites_already_in_project'] += 1
+
+            if rejected and not stats['new_composites'] + stats['existing_composites']:
+                raise BulkLoadRejectedError("; ".join(stats['errors'][:5]))
+
+        except BulkLoadRejectedError:
+            raise
         except Exception as e:
             stats['errors'].append(f"Fatal error during bulk load: {str(e)}")
             logger.error("Bulk load failed: %s", str(e))
 
         return stats
+
+    def _load_item(
+        self,
+        db: Session,
+        item: Dict[str, Any],
+        default_priority: int,
+        project: Optional[Project]
+    ) -> Tuple[bool, bool, Optional[bool]]:
+        """
+        Load one bulk item inside its own savepoint, so an item the database
+        rejects leaves the session usable for the others.
+
+        Returns:
+            Tuple of (created, updated, added_to_project); the last is None
+            when no project was given
+        """
+        def load() -> Tuple[bool, bool, Optional[bool]]:
+            with db.begin_nested():
+                composite, created, updated = self.get_or_create_composite(
+                    db, item['number'],
+                    current_composite=item.get('current_composite'),
+                    has_snfs_form=item.get('has_snfs_form'),  # None if not provided
+                    snfs_difficulty=item.get('snfs_difficulty'),
+                    is_complete=item.get('is_complete'),
+                    is_fully_factored=item.get('is_fully_factored'),
+                    priority=item.get('priority', default_priority),
+                    is_active=item.get('is_active'),
+                    prior_t_level=item.get('prior_t_level')
+                )
+                added_to_project = None
+                if project:
+                    _, added_to_project = self.add_composite_to_project(
+                        db, composite.id, project.id, default_priority
+                    )
+                return created, updated, added_to_project
+
+        try:
+            return load()
+        except IntegrityError:
+            # Usually an overlapping upload that committed the same number (or
+            # project link) after the lookup; a second look finds its row.
+            return load()
 
     # ==================== Details and Statistics ====================
 

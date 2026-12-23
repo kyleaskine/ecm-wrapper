@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from typing import Optional
 
@@ -6,6 +6,7 @@ from ...database import get_db
 from ...dependencies import get_work_service
 from ...services.work_assignment import WorkAssignmentService
 from ...config import get_settings
+from ...constants import MAX_INT4
 from ...utils.transactions import transaction_scope
 
 router = APIRouter()
@@ -79,7 +80,7 @@ def start_work(
 def update_progress(
     work_id: str,
     client_id: str,
-    curves_completed: int,
+    curves_completed: int = Query(ge=0, le=MAX_INT4),
     message: Optional[str] = None,
     db: Session = Depends(get_db),
     work_service: WorkAssignmentService = Depends(get_work_service)

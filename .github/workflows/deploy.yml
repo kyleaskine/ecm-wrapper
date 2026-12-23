@@ -110,13 +110,29 @@ jobs:
           echo "📦 Pulling latest Docker images..."
           $DOCKER_COMPOSE -f docker-compose.prod.yml.active pull || true
 
-          # Stop existing services
-          echo "🛑 Stopping existing services..."
-          $DOCKER_COMPOSE -f docker-compose.prod.yml.active down || true
+          # Build while the old version keeps serving
+          echo "🏗️  Building..."
+          $DOCKER_COMPOSE -f docker-compose.prod.yml.active build api
 
-          # Build and start services
-          echo "🏗️  Building and starting services..."
-          $DOCKER_COMPOSE -f docker-compose.prod.yml.active up -d --build
+          # Migrate before the old version stops, in a one-off container. A
+          # migration waits for every open transaction on its tables (a
+          # pg_dump, an idle psql session); the old version answers requests
+          # meanwhile, and lock_timeout ends the wait after 30 s. A failed
+          # migration ends the deploy here (set -e) with the old version still
+          # up, as does a database at a revision this code does not have (a
+          # rollback past a migration, see PRODUCTION_DEPLOY.md). So every
+          # migration must also work with the code before it.
+          echo "🗄️  Running migrations..."
+          $DOCKER_COMPOSE -f docker-compose.prod.yml.active run --rm --no-deps \
+            -e PGOPTIONS='-c lock_timeout=30s' api alembic upgrade head
+
+          # Replace the old container, always: secrets are read once at
+          # startup, and plain `up -d` keeps a container whose image and
+          # compose file are unchanged, so a deploy that only rotates a secret
+          # would keep the old value. Its start command runs
+          # `alembic upgrade head` again, which now finds nothing to do.
+          echo "🚀 Starting services..."
+          $DOCKER_COMPOSE -f docker-compose.prod.yml.active up -d --force-recreate
 
           # Wait for services to be ready
           echo "⏳ Waiting for services to be ready..."

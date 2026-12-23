@@ -15,6 +15,7 @@ from ...models import Composite, ECMAttempt, Factor, ProjectComposite, Project
 from ...services.composites import CompositeService
 from ...utils.errors import get_or_404, not_found_error
 from ...utils.calculations import ECMCalculations
+from ...utils.query_helpers import get_project_names
 
 router = APIRouter()
 
@@ -79,17 +80,6 @@ def get_composite_stats(
         last_attempt=last_attempt
     )
 
-    # Get associated projects
-    project_links = db.query(ProjectComposite).filter(
-        ProjectComposite.composite_id == comp.id
-    ).all()
-
-    project_names = []
-    for link in project_links:
-        project = db.query(Project).filter(Project.id == link.project_id).first()
-        if project:
-            project_names.append(project.name)
-
     return CompositeStats(
         composite=comp.number,
         current_composite=comp.current_composite,
@@ -103,7 +93,7 @@ def get_composite_stats(
         status=status,
         factors_found=factors_list,
         ecm_work=ecm_work,
-        projects=project_names
+        projects=get_project_names(db, [comp.id]).get(comp.id, [])
     )
 
 
@@ -233,26 +223,17 @@ def get_top_composites_by_progress(
     # Get total count before pagination
     total = query.count()
 
-    # Sort by ecm_progress (pre-computed column) and apply limit at DB level
-    # This is much faster than loading all composites and sorting in Python
+    # Unless include_factored is set, ix_composites_progress_ranking serves this order
     composites = query.order_by(
         Composite.ecm_progress.desc().nulls_last()
     ).limit(limit).all()
 
-    # Get project associations for each composite
+    # One lookup for the whole list: nothing indexes project_composites by
+    # composite_id first, so each separate lookup would scan the table
+    project_names = get_project_names(db, [comp.id for comp in composites])
+
     result_items = []
     for comp in composites:
-        # Get associated projects
-        project_links = db.query(ProjectComposite).filter(
-            ProjectComposite.composite_id == comp.id
-        ).all()
-
-        project_names = []
-        for link in project_links:
-            proj = db.query(Project).filter(Project.id == link.project_id).first()
-            if proj:
-                project_names.append(proj.name)
-
         result_items.append(CompositeProgressItem(
             id=comp.id,
             number=comp.number,
@@ -266,7 +247,7 @@ def get_top_composites_by_progress(
             priority=comp.priority,
             is_fully_factored=comp.is_fully_factored,
             is_active=comp.is_active,
-            projects=project_names
+            projects=project_names.get(comp.id, [])
         ))
 
     return TopCompositesResponse(

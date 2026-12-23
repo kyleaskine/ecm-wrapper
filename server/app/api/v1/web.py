@@ -184,7 +184,8 @@ def testing_status(
     ).filter(
         *base_filter
     ).order_by(
-        Composite.priority.desc(), Composite.digit_length.asc()
+        # id last: without a unique key, tied rows move between pages
+        Composite.priority.desc(), Composite.digit_length.asc(), Composite.id.asc()
     ).offset(offset).limit(limit).all()
 
     # Get method counts for all composites in this page using aggregation (fixes N+1 query problem)
@@ -705,7 +706,7 @@ def recent_factors(
         query = query.filter(func.length(Factor.factor) <= max_digits)
 
     total = query.count()
-    factors = query.order_by(Factor.created_at.desc()).offset(offset).limit(limit).all()
+    factors = query.order_by(Factor.created_at.desc(), Factor.id.desc()).offset(offset).limit(limit).all()
 
     # Pre-fetch composites and attempts for factor rows (eliminates N+1 template queries)
     factor_composite_ids = list({f.composite_id for f in factors if f.composite_id})

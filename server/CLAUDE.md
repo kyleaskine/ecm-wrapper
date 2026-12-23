@@ -287,6 +287,75 @@ leftovers and lowered composites with a partial stage 2.
 
 ## Recent Server Bug Fixes
 
+### Max-Effort Review Fixes (2026-12-23)
+- **Migrations run before the old container stops.** `deploy.yml` builds, then
+  runs `alembic upgrade head` in a one-off container with
+  `lock_timeout=30s`, then replaces the container (`--force-recreate`, so a
+  deploy that only rotates a secret still restarts the process, which reads
+  secrets once). Before, it stopped the API
+  first, and a migration waiting on an open transaction (a `pg_dump`, an idle
+  psql session) kept it down for as long as that lasted. A failed migration,
+  or a database at a revision the code lacks, now ends the deploy with the old
+  version still serving. **So every migration must work with the code before
+  it**: add a column or index before the code uses it, and remove one only
+  after the code has stopped using it. Rolling back past a migration:
+  `PRODUCTION_DEPLOY.md`, "Rollback Procedure".
+- **Indexes declared in the models.** `ix_composites_current_composite` (hash),
+  `ix_ecm_attempts_composite_id` and `ix_factors_composite_id` existed only in
+  migrations, so autogenerate proposed dropping them. `alembic check` against
+  a migrated PostgreSQL database now reports no differences; run it after a
+  model change. PostgreSQL-only indexes use `.ddl_if(dialect='postgresql')`
+  so `create_all` in the SQLite tests skips them.
+- **`ix_composites_progress_ranking`** (`b4d8f2a6c0e1`) replaces
+  `ix_composites_ecm_progress`, which could not serve the lists' `ecm_progress
+  DESC NULLS LAST` order. `POST /composites/top-progress` also reads project
+  names in one query (`get_project_names()` in `app/utils/query_helpers.py`)
+  instead of two per composite: at `limit: 1000`, 2,001 statements and 2.1 s
+  became 3 statements and 74 ms on the production copy.
+- **Deleting a composite in a project** returned 500 (the `project_composites`
+  foreign key). `delete_composite()` now removes its project links; the
+  projects stay.
+- **Bulk uploads** (`bulk_load_composites()`): each item runs in its own
+  savepoint. Before, one item the database rejected broke the session, and
+  the whole upload was lost with a generic 400. A unique violation is retried
+  once (an overlapping upload that committed the same number). If the database
+  rejects items and nothing is stored, the endpoint returns 400 naming them;
+  otherwise the rejected items are listed in `errors` with HTTP 200, as invalid
+  numbers already were.
+- **Stable paging:** the testing-status, inactive and recently added lists and
+  both factor lists end their sort with `id`. Tied rows otherwise moved between
+  pages (12,246 of 99,065 composites never shown on testing-status). Attempts,
+  work assignments and residues never share a `created_at` (one row per
+  transaction), and an `id` key there turns deep pages into full sorts, so
+  those lists are unchanged.
+- **Input limits match the columns** (`app/constants.py`): `client_id` 255 on
+  every endpoint that stores one, curve counts 0 to 2^31−1, `program` 50.
+  `program_version` is truncated to 50 rather than rejected. `factor_found` is
+  digits only, up to 2,000 (it is stored as sent when `factors_found` is also
+  given, and a longer value would stop the `a7d3e9b1c5f2` downgrade rebuilding
+  its index). Each used to pass validation and then fail with a 500.
+- **Migration helpers:** `_drop_if_invalid` returns early under `alembic
+  --sql`, which used to crash, and `f6204945eb74`'s downgrade now drops an
+  invalid leftover before rebuilding.
+- **`estimated_time_minutes`** is one day for `pm1`, `pp1` and `p1`, the
+  `/p1-work` claim (`DEFAULT_P1_CLAIM_TIMEOUT_DAYS`); combined `p1`
+  assignments reported 30 minutes.
+- **Work timeouts are bounded:** `timeout_days` is 1–14 on `/ecm-work` and
+  `/p1-work` (`MAX_WORK_TIMEOUT_DAYS`), and an admin reservation's
+  `duration_hours` 1 to ten years. `/p1-work?timeout_days=0` created
+  assignments that were already expired: the per-client quota skipped them
+  while the busy filter still blocked their composites, so one
+  unauthenticated client could reserve the whole pool. Huge values were a 500.
+- **Client IPs from proxy headers must parse as addresses**
+  (`app/rate_limit.py`). The leftmost `X-Forwarded-For` entry is whatever the
+  client sent (nginx appends to it); anything else falls back to the next
+  header, then the connection's address. A long value failed the submission
+  (`client_ip` is VARCHAR(45)) and chose the client's rate-limit identity.
+- **`factor_found: ""` is stored as NULL.** Stored as `""`, it counted as a
+  found factor, so a stage-2 attempt with no curves could complete a residue
+  and supersede its stage 1. `completion_rejection_reason()` also treats the
+  `""` rows stored before this (two in the 2026-11 copy) as no factor.
+
 ### Residue Stage-1 Link Validation (2026-11)
 - **Problem**: Completing a residue supersedes its `stage1_attempt_id`, and
   upload never checked that link. Production had 10 bad links. Five came from

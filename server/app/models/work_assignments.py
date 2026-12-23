@@ -3,7 +3,7 @@ from typing import Optional, TYPE_CHECKING
 from sqlalchemy import String, ForeignKey, DateTime, Text, Index, BigInteger, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .base import Base, TimestampMixin
-from ..constants import default_ecm_claim_timeout_hours
+from ..constants import DEFAULT_P1_CLAIM_TIMEOUT_DAYS, default_ecm_claim_timeout_hours
 
 if TYPE_CHECKING:
     from .composites import Composite
@@ -57,9 +57,9 @@ class WorkAssignment(Base, TimestampMixin):
             # Scale by B1 value (higher B1 = longer time)
             base_time = self.curves_requested * (self.b1 / 50000)
             return max(5, int(base_time))  # Minimum 5 minutes
-        elif self.method in ['pm1', 'pp1']:
-            # P-1/P+1 typically longer per attempt
-            return max(10, int(self.b1 / 100000))  # Scale with B1
+        elif self.method in ('pm1', 'pp1', 'p1'):
+            # /p1-work's default claim; 'p1' is P-1 and P+1 in one assignment
+            return DEFAULT_P1_CLAIM_TIMEOUT_DAYS * 24 * 60
         else:
             return 30  # Default for unknown methods
 

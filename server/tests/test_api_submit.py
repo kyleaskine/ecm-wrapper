@@ -917,3 +917,86 @@ class TestSubmitStageBounds:
         # NFS results carry b1=0 (production has such rows)
         composite = create_composite("12345678901234567890", digit_length=20)
         assert self._submit(client, composite, method="nfs", b1=0).status_code == 200
+
+
+class TestSubmitColumnLimits:
+    """Values the columns cannot store are a 422, not a 500 after validation."""
+
+    @staticmethod
+    def _submit(client, composite, results=None, **fields):
+        return client.post("/api/v1/submit_result", json={
+            "composite": composite["current_composite"],
+            "client_id": "test-client",
+            "method": "ecm",
+            "program": "gmp-ecm",
+            "parameters": {"b1": 50000, "curves": 10},
+            "results": {"curves_completed": 10, **(results or {})},
+            **fields,
+        })
+
+    @pytest.mark.parametrize("fields, results", [
+        ({"client_id": "c" * 256}, None),
+        ({"program": "p" * 51}, None),
+        ({"parameters": {"b1": 50000, "curves": 2**31}}, None),
+        ({"parameters": {"b1": 50000, "curves": -1}}, None),
+        ({}, {"curves_completed": 2**31}),
+        ({}, {"curves_completed": -1}),
+        ({}, {"factor_found": "1" * 2001}),
+        ({}, {"factor_found": "12ab"}),
+        ({}, {"factor_found": " "}),
+    ])
+    def test_unstorable_values_rejected(self, client, fields, results):
+        composite = create_composite("12345678901234567890", digit_length=20)
+        assert self._submit(client, composite, results, **fields).status_code == 422
+
+    def test_long_program_version_truncated(self, client, db_session):
+        from app.models.attempts import ECMAttempt
+        composite = create_composite("12345678901234567890", digit_length=20)
+        response = self._submit(client, composite, program_version="7.0.7-" + "x" * 60)
+        assert response.status_code == 200
+        attempt = db_session.get(ECMAttempt, response.json()["attempt_id"])
+        assert attempt.program_version == ("7.0.7-" + "x" * 60)[:50]
+
+    def test_limits_accept_the_largest_storable_values(self, client):
+        composite = create_composite("12345678901234567890", digit_length=20)
+        response = self._submit(
+            client, composite, {"curves_completed": 2**31 - 1},
+            client_id="c" * 255, program="p" * 50,
+            parameters={"b1": 50000, "curves": 2**31 - 1},
+        )
+        assert response.status_code == 200
+
+    def test_work_endpoints_reject_long_client_id(self, client):
+        long_id = "c" * 256
+        assert client.get("/api/v1/ecm-work", params={"client_id": long_id}).status_code == 422
+        assert client.get("/api/v1/p1-work", params={"client_id": long_id}).status_code == 422
+        assert client.get("/api/v1/residues/work",
+                          headers={"X-Client-ID": long_id}).status_code == 422
+
+    def test_empty_factor_found_is_no_factor(self, client, db_session):
+        # Stored as "", it counted as a found factor in residue completion
+        from app.models.attempts import ECMAttempt
+        composite = create_composite("12345678901234567890", digit_length=20)
+        response = self._submit(client, composite, {"factor_found": ""})
+        assert response.status_code == 200
+        assert response.json()["factor_status"] == "no_factor"
+        assert db_session.get(ECMAttempt, response.json()["attempt_id"]).factor_found is None
+
+
+class TestResidueCompletionNeedsARealFactor:
+    """Rows stored before "" became NULL have factor_found = ''."""
+
+    @staticmethod
+    def _reason(factor_found, curves_completed):
+        from app.models.attempts import ECMAttempt
+        from app.models.residues import ECMResidue
+        from app.services.residue_manager import ResidueManager
+        residue = ECMResidue(curve_count=100, b1=11_000_000)
+        attempt = ECMAttempt(factor_found=factor_found, curves_completed=curves_completed, b2=None)
+        return ResidueManager().completion_rejection_reason(residue, attempt)
+
+    def test_empty_factor_needs_the_curves(self):
+        assert "only 0 curves" in self._reason("", 0)
+
+    def test_real_factor_needs_no_curves(self):
+        assert self._reason("1234567", 0) is None
