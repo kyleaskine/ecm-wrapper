@@ -4,10 +4,38 @@ Standalone Python clients for distributed integer factorization using GMP-ECM, Y
 
 ## Quick Start
 
-1. **Install dependencies:**
+Use Python 3.11 or newer for new installs. The pinned packages require at least
+Python 3.10. Existing Python 3.9 and 3.10 clients warn about upstream security
+support and continue with their installed packages.
+
+1. **Choose how to manage dependencies**
+
+   - **Existing installs** can keep using their current interpreter and package manager.
+     The client never installs or updates packages at startup.
+   - **Cloud setup** checks that `python3` is at least 3.10 before replacing
+     the checkout. It creates `.venv` in the client directory. Its commands use
+     `.venv/bin/python` directly, including after a new login. Use the update
+     command below to refresh packages. Rerunning `setup_cloud.sh` replaces the checkout.
+   - **New local installs** can use these commands from `client/` on Linux or macOS.
+
    ```bash
-   pip install requests pyyaml
+   python3 -m venv .venv
+   .venv/bin/python -m pip install -r requirements.txt
    ```
+
+   In the examples below, use `.venv/bin/python` in place of `python3` if you
+   created a virtual environment. Alternatively, run `source .venv/bin/activate`
+   once per shell. On Windows the interpreter is `.venv\Scripts\python.exe`.
+
+   The Bash launchers in `client/scripts/` use `PYTHON` if you set it.
+   Otherwise they use `client/.venv/bin/python` when executable and fall back
+   to `python3` on your PATH. Set `PYTHON` to an interpreter name or path
+   without additional arguments.
+
+   After pulling dependency updates, rerun `.venv/bin/python -m pip install -r requirements.txt`.
+   For development, use `requirements-dev.txt` instead. The weekly audit checks
+   the repository's requirements. Users who manage packages through their OS
+   should apply security updates through that package manager.
 
 2. **Configure your client:**
    - Copy `client.local.yaml.example` to `client.local.yaml`

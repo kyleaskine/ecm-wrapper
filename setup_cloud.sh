@@ -22,6 +22,22 @@ else
     SUDO="sudo"
 fi
 
+# Check the interpreter that will create the venv before replacing any checkout.
+if ! command -v python3 &> /dev/null; then
+    $SUDO apt-get update -qq
+    $SUDO apt-get install -y python3 python3-venv
+fi
+
+python3 -c '
+import sys
+if sys.version_info < (3, 10):
+    sys.exit(
+        "Cloud setup requires Python 3.10+ for the pinned client dependencies. "
+        "Found Python %s. Select a newer python3 on PATH or use a newer image."
+        % sys.version.split()[0]
+    )
+'
+
 # Install git if needed
 if ! command -v git &> /dev/null; then
     echo "Installing git..."
@@ -29,10 +45,11 @@ if ! command -v git &> /dev/null; then
     $SUDO apt-get install -y git
 fi
 
-# Install python3 and pip if needed
-if ! command -v python3 &> /dev/null; then
-    echo "Installing python3..."
-    $SUDO apt-get install -y python3 python3-pip
+# Minimal Ubuntu images can have python3 without the venv/ensurepip modules.
+if ! python3 -c 'import venv, ensurepip' 2>/dev/null; then
+    echo "Installing Python virtual environment support..."
+    $SUDO apt-get update -qq
+    $SUDO apt-get install -y python3-venv
 fi
 
 echo "✓ Dependencies ready"
@@ -312,16 +329,14 @@ fi
 # Step 6: Install Python Dependencies
 # ============================================================
 echo ""
-echo "📚 Installing Python dependencies..."
-# Use `python3 -m pip` so packages land in the same interpreter that runs the
-# client (vast.ai images often ship with conda + system Python side-by-side).
-# Fall back to --break-system-packages for PEP 668 environments.
-if ! python3 -m pip install requests pyyaml; then
-    echo "⚠️  pip install failed, retrying with --break-system-packages..."
-    python3 -m pip install --break-system-packages requests pyyaml
-fi
-echo "✓ Dependencies installed (requests, pyyaml)"
-python3 -c "import requests, yaml; print(f'   requests {requests.__version__}, pyyaml {yaml.__version__}')"
+echo "📚 Installing Python dependencies in client/.venv..."
+# Use the same interpreter for installation, verification and launch. The
+# examples also work in a new shell without activating the environment.
+CLIENT_PYTHON=.venv/bin/python
+python3 -m venv .venv
+"$CLIENT_PYTHON" -m pip --require-virtualenv install --only-binary=:all: -r requirements.txt
+"$CLIENT_PYTHON" -m pip check
+"$CLIENT_PYTHON" -c "import requests, yaml; print(f'   requests {requests.__version__}, pyyaml {yaml.__version__}')"
 
 # ============================================================
 # Step 7: Create Configuration
@@ -377,33 +392,33 @@ echo ""
 echo "Example commands:"
 echo ""
 echo "  # Change to client directory"
-echo "  cd $INSTALL_DIR/client"
+printf '  cd %q\n' "$INSTALL_DIR/client"
 echo ""
 echo "  # Test with a small number (ecm_wrapper.py doesn't submit by default)"
-echo "  python3 ecm_wrapper.py --composite \"123456789012345\" --curves 10 --b1 11000"
+echo "  $CLIENT_PYTHON ecm_wrapper.py --composite \"123456789012345\" --curves 10 --b1 11000"
 echo ""
 if [ "$GPU_ENABLED" = "true" ]; then
 echo "  # Auto-work mode (progressive strategy, GPU stage 1 only; client selects B1)"
-echo "  python3 ecm_client.py --work-type progressive --stage1-only --priority $PRIORITY_VALUE -v"
+echo "  $CLIENT_PYTHON ecm_client.py --work-type progressive --stage1-only --priority $PRIORITY_VALUE -v"
 echo ""
 echo "  # Auto-work with specific count"
-echo "  python3 ecm_client.py --work-type progressive --work-count 10 --stage1-only --priority $PRIORITY_VALUE -v"
+echo "  $CLIENT_PYTHON ecm_client.py --work-type progressive --work-count 10 --stage1-only --priority $PRIORITY_VALUE -v"
 echo ""
 echo "  # Auto-work with both stages on the GPU (server t-level targets)"
-echo "  python3 ecm_client.py --standard --gpu --priority $PRIORITY_VALUE -v"
+echo "  $CLIENT_PYTHON ecm_client.py --standard --gpu --priority $PRIORITY_VALUE -v"
 echo ""
 echo "  # Process GPU stage 1 residues uploaded by other clients (stage 2 on the GPU)"
-echo "  python3 ecm_client.py --stage2-only --gpu --b2 -1"
+echo "  $CLIENT_PYTHON ecm_client.py --stage2-only --gpu --b2 -1"
 echo ""
 else
 echo "  # Auto-work with multiprocess (progressive strategy, server t-level targets)"
-echo "  python3 ecm_client.py --work-type progressive --multiprocess --priority $PRIORITY_VALUE -v"
+echo "  $CLIENT_PYTHON ecm_client.py --work-type progressive --multiprocess --priority $PRIORITY_VALUE -v"
 echo ""
 echo "  # Auto-work with specific count"
-echo "  python3 ecm_client.py --work-type progressive --multiprocess --work-count 10 --priority $PRIORITY_VALUE -v"
+echo "  $CLIENT_PYTHON ecm_client.py --work-type progressive --multiprocess --work-count 10 --priority $PRIORITY_VALUE -v"
 echo ""
 echo "  # Process GPU stage 1 residues uploaded by other clients (stage 2 on the CPU)"
-echo "  python3 ecm_client.py --stage2-only --workers $(nproc)"
+echo "  $CLIENT_PYTHON ecm_client.py --stage2-only --workers $(nproc)"
 echo ""
 fi
 echo "============================================================"
@@ -418,8 +433,8 @@ if [[ "$START_NOW" =~ ^[Yy]$ ]]; then
     echo ""
     cd "$INSTALL_DIR/client"
     if [ "$GPU_ENABLED" = "true" ]; then
-        python3 ecm_client.py --work-type progressive --stage1-only --priority $PRIORITY_VALUE -v
+        "$CLIENT_PYTHON" ecm_client.py --work-type progressive --stage1-only --priority "$PRIORITY_VALUE" -v
     else
-        python3 ecm_client.py --work-type progressive --multiprocess --priority $PRIORITY_VALUE -v
+        "$CLIENT_PYTHON" ecm_client.py --work-type progressive --multiprocess --priority "$PRIORITY_VALUE" -v
     fi
 fi

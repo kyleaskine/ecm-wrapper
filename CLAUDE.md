@@ -16,8 +16,10 @@ ECM Coordination Middleware - a minimal, focused system for coordinating distrib
 
 ### Client Development
 ```bash
-# Install client dependencies
-pip install requests pyyaml
+# New local development environment (from the repository root)
+python3 -m venv client/.venv
+source client/.venv/bin/activate
+python3 -m pip install -r client/requirements-dev.txt
 
 # Run ECM factorization with GMP-ECM
 python3 client/ecm_wrapper.py --composite "123456789012345" --curves 100 --b1 50000

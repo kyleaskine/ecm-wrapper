@@ -1,0 +1,9 @@
+# Runtime packages for new installs. Keep test tools out of the cloud client.
+requests==2.34.2
+PyYAML==6.0.5
+
+# Pin Requests' dependencies so the install matches the weekly audit.
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.22
+urllib3==2.8.1

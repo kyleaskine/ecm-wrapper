@@ -17,9 +17,9 @@ Modes:
 import signal
 import sys
 
-if sys.version_info < (3, 9):
-    print(f"Error: Python 3.9+ is required (you have Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro})")
-    sys.exit(1)
+from lib.python_version import check_python_version
+
+check_python_version()
 
 from lib.ecm_executor import ECMWrapper
 from lib.ecm_modes import (

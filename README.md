@@ -25,11 +25,17 @@ docker-compose -f docker-compose.simple.yml up -d
 
 ### Run Client
 
+Python 3.11+ is recommended. Existing clients with working dependencies can
+keep their current setup. New cloud installs create `client/.venv` automatically.
+See the [client setup guide](client/README.md#quick-start) for updates and manual installs.
+
 ```bash
 cd client/
 
-# Install dependencies
-pip install requests pyyaml
+# New local installs only (Linux/macOS)
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
 
 # Configure client (copy example and edit with your settings)
 cp client.local.yaml.example client.local.yaml
@@ -216,21 +222,23 @@ ecm-wrapper/
 - **Development**: pytest (for running tests)
 
 ### Client
-- **Python 3.8+**
-- **Required packages**: `requests`, `pyyaml` (install via: `pip install requests pyyaml`)
+- **Python 3.11+** recommended. The pinned packages need 3.10+. Existing manual installations can still use 3.9 with compatible packages.
+- **Required packages** are listed in [client/requirements.txt](client/requirements.txt).
 - **Factorization binaries** (configure paths in `client.local.yaml`):
   - GMP-ECM binary (for `ecm_wrapper.py` / `ecm_client.py`) - Required
   - YAFU binary (for `yafu_wrapper.py`) - Optional
   - CADO-NFS (for `cado_wrapper.py` and `aliquot_wrapper.py`) - Optional
-- **Testing**: pytest (install via: `pip install pytest`)
+- **Testing** uses [client/requirements-dev.txt](client/requirements-dev.txt), which includes the runtime dependencies and pytest.
 
 ## Development
 
 ### Running Tests
 ```bash
-# Client tests
+# Client tests from the repository root with the local environment above
 cd client/
-pytest tests/ -v
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest tests/ -v
+cd ..
 
 # Server tests (requires database)
 cd server/

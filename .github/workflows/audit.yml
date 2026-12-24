@@ -5,34 +5,49 @@ on:
     branches: [ main ]
     paths:
       - 'server/requirements.txt'
+      - 'client/requirements*.txt'
       - '.github/workflows/audit.yml'
   pull_request:
     paths:
       - 'server/requirements.txt'
+      - 'client/requirements*.txt'
       - '.github/workflows/audit.yml'
   # New advisories get published without us pushing any code, so poll weekly.
   schedule:
     - cron: '0 7 * * 1'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   pip-audit:
+    name: ${{ matrix.check }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Preserve the existing server check name and Docker Python version.
+          - check: pip-audit
+            requirements: server/requirements.txt
+            python: '3.11'
+          # The dev file includes the runtime pins plus the test runner.
+          - check: client-pip-audit
+            requirements: client/requirements-dev.txt
+            python: '3.11'
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    # Must match server/docker/Dockerfile: the dependency tree is resolved
-    # per Python version, so auditing on a different one audits a set that is
-    # not necessarily the deployed set.
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        python-version: ${{ matrix.python }}
 
     - name: Install pip-audit
-      run: pip install pip-audit==2.9.0
+      run: python -m pip install pip-audit==2.10.1
 
     # Audits the pinned set without installing it (--no-deps would hide
     # transitive vulns, so let pip-audit resolve the full tree).
@@ -44,10 +59,14 @@ jobs:
     # --strict: without it, a dependency whose metadata cannot be collected is
     # skipped with a warning and the job still exits 0 -- a silent hole in the
     # gate.
-    - name: Audit server requirements
+    - name: Audit ${{ matrix.requirements }}
+      env:
+        # Include dependencies like packaging even if the audit environment
+        # already installed them while bootstrapping pip and wheel.
+        PIP_IGNORE_INSTALLED: '1'
       run: |
         pip-audit \
-          --requirement server/requirements.txt \
+          --requirement "${{ matrix.requirements }}" \
           --progress-spinner off \
           --desc on \
           --strict

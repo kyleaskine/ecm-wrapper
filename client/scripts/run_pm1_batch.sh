@@ -1,4 +1,7 @@
 #!/bin/bash
+# shellcheck source=client/scripts/client_env.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/client_env.sh" || exit 1
+
 echo "Starting P-1 batch testing on $(wc -l < data/numbers.txt.pm1) numbers"
 echo "Results will be logged to data/factors_found.txt"
 echo "=========================================="
@@ -18,7 +21,7 @@ while IFS= read -r number <&3; do
     count=$((count + 1))
     echo "[$count/$total] Starting P-1 on $(echo $number | cut -c1-20)...$(echo $number | cut -c-20) ($(echo ${#number}) digits)"
 
-    python3 ecm_wrapper.py --composite "$number" --method pm1 -v --submit
+    "$PYTHON" ecm_wrapper.py --composite "$number" --method pm1 -v --submit
 
     echo "[$count/$total] Completed P-1 test"
     echo "---"

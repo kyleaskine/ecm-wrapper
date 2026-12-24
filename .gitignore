@@ -110,6 +110,8 @@ node_modules/
 *.csv
 *.txt
 !client/example_b2_dictionary.txt
+!client/requirements.txt
+!client/requirements-dev.txt
 numbers_with_keys*
 number_key_mapping*
 *_batch_with_keys*
